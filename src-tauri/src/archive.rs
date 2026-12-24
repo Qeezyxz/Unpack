@@ -136,6 +136,10 @@ fn classify_error(stderr: &str, had_password: bool) -> String {
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with("7-Zip") && !l.contains('%'))
+        // `list` passes 7-Zip's whole output: for a damaged archive that includes every entry it
+        // could still read ("Path = …", "Size = …"), which is not part of the message.
+        .filter(|l| !l.contains(" = ") && !l.ends_with(" ="))
+        .take(6)
         .collect();
     if msg.is_empty() {
         "7-Zip could not open this archive.".into()
@@ -433,7 +437,7 @@ fn run_capped(
         }
         Some(1) => {
             progress(100, "");
-            Ok(Vec::new())
+            Ok(warning_lines(&err_text))
         }
         Some(2) if tolerable_errors(&err_text) => {
             // e.g. a tar hard link pointing outside the archive: skip that entry, keep the rest.
@@ -451,6 +455,36 @@ fn run_capped(
         }
         _ => Err(classify_error(&err_text, had_password)),
     }
+}
+
+/// What 7-Zip complained about when it finished with "warning" (exit code 1): the text from its
+/// summary, without banners. Never empty, so a warning can't pass for a clean run.
+fn warning_lines(err: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for l in err.lines().map(str::trim) {
+        let l = l.strip_prefix("WARNING:").unwrap_or(l).trim();
+        let banner = l.is_empty()
+            || l.starts_with("---")
+            || l.starts_with("Scan WARNINGS")
+            || l.starts_with("WARNINGS")
+            || l.starts_with("Archives with Warnings")
+            || l.starts_with("Warnings:");
+        // "name : reason" says it all; the first block repeats the two halves on their own lines.
+        if !banner && !out.iter().any(|o| o == l) {
+            out.push(l.to_string());
+        }
+    }
+    let full: Vec<String> = out.iter().filter(|l| l.contains(" : ")).cloned().collect();
+    out.retain(|l| {
+        !full.iter().any(|f| {
+            f != l
+                && (f.starts_with(&format!("{l} : ")) || f.ends_with(&format!(" : {l}")))
+        })
+    });
+    if out.is_empty() {
+        out.push("7-Zip finished with a warning but didn't say why.".into());
+    }
+    out
 }
 
 /// True when 7-Zip's only errors were hard links it refused to create.
@@ -533,7 +567,7 @@ pub fn archive_stem(path: &Path) -> String {
     let lower = name.to_lowercase();
     for ext in [
         ".tar.gz", ".tar.bz2", ".tar.xz", ".zip", ".rar", ".7z", ".tar", ".tgz", ".gz", ".bz2",
-        ".xz", ".iso",
+        ".xz", ".iso", ".cab", ".arj", ".lzh", ".z", ".lzma", ".wim", ".zipx",
     ] {
         if lower.ends_with(ext) && name.len() > ext.len() {
             return safe_segment(&name[..name.len() - ext.len()]);
@@ -811,11 +845,22 @@ fn merge_replace(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> std::io:
             dst.display()
         ));
     }
+    let dst_meta = fs::symlink_metadata(dst).ok();
+    // A file where the archive has a folder, or the other way round, isn't "the same file": keep
+    // what was there under a new name instead of deleting it (it can be a whole folder tree).
+    if dst_meta.as_ref().is_some_and(|m| m.is_dir() != src.is_dir()) {
+        let parent = dst.parent().unwrap_or(Path::new("."));
+        let kept = free_name(parent, &format!("{}-old", name_of(dst)));
+        rename_noreplace(dst, &kept)?;
+        warnings.push(format!(
+            "{} was a {} but the archive has a {} with that name; the old one was kept as {}.",
+            dst.display(),
+            if src.is_dir() { "file" } else { "folder" },
+            if src.is_dir() { "folder" } else { "file" },
+            name_of(&kept)
+        ));
+    }
     if src.is_dir() {
-        let dst_meta = fs::symlink_metadata(dst).ok();
-        if dst_meta.as_ref().is_some_and(|m| !m.is_dir()) {
-            fs::remove_file(dst)?;
-        }
         if fs::symlink_metadata(dst).is_err() {
             fs::create_dir(dst)?;
         }
@@ -825,12 +870,33 @@ fn merge_replace(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> std::io:
         }
         fs::remove_dir(src)
     } else {
-        match fs::symlink_metadata(dst) {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(dst)?,
-            Ok(_) => fs::remove_file(dst)?,
-            Err(_) => {}
+        replace_one_file(src, dst)
+    }
+}
+
+/// Put file `src` at `dst`, replacing the file there. On one drive the rename swaps them in a
+/// single step. Otherwise the old file is set aside until the new one is complete, and put back if
+/// that fails, so a full drive or an unplugged stick never costs the old file.
+fn replace_one_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if fs::symlink_metadata(dst).is_err() {
+        return move_new(src, dst);
+    }
+    let parent = dst.parent().unwrap_or(Path::new("."));
+    let aside = free_name(parent, &format!(".unpack-old-{}", name_of(dst)));
+    rename_noreplace(dst, &aside)?;
+    match move_new(src, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(&aside);
+            Ok(())
         }
-        move_path(src, dst)
+        Err(e) => {
+            // move_new only makes `dst` once the copy is complete, so its place is normally free.
+            let _ = rename_noreplace(&aside, dst);
+            Err(e)
+        }
     }
 }
 
@@ -1105,6 +1171,27 @@ fn sweep_stale_staging(parent: &Path, own: &Path, warnings: &mut Vec<String>) {
     }
 }
 
+/// Why this archive can't fit in `parent`, judged from its listing, so a long extraction doesn't
+/// fail half-way. A .gz only records its size modulo 4 GB (and it can be nonsense), so it isn't
+/// used; an unknown free space never blocks.
+fn space_problem(listing: &Listing, parent: &Path, free: Option<u64>) -> Option<String> {
+    if listing.format == "gz" {
+        return None;
+    }
+    let need = listing
+        .entries
+        .iter()
+        .filter(|e| !e.dir)
+        .fold(0u64, |a, e| a.saturating_add(e.size));
+    let free = free.filter(|f| *f < need)?;
+    Some(format!(
+        "Not enough free space on {}: this archive unpacks to {}, but only {} is free.",
+        crate::safecopy::plain(&parent.display().to_string()),
+        human(need),
+        human(free)
+    ))
+}
+
 /// Extract an archive: 7-Zip writes into a hidden staging folder next to the
 /// destination, which is then checked and moved into place (rename = instant on
 /// the same drive, so multi-GB archives aren't copied twice).
@@ -1167,6 +1254,10 @@ pub fn extract(
                 inner_left: 0,
             });
         }
+    }
+
+    if let Some(e) = space_problem(&listing, parent, crate::god::free_space(parent)) {
+        return Err(e);
     }
 
     // R27 L: the lock comes first (create_new, so never someone else's), then the folder.
@@ -3145,6 +3236,20 @@ pub fn create(
             );
         }
     }
+    // Each item is stored under its own name at the top of the archive, so two items with the same
+    // name can't both go in (Windows compares names without case).
+    let mut names: HashMap<String, &PathBuf> = HashMap::new();
+    for s in sources {
+        let Some(n) = s.file_name() else { continue };
+        let n = n.to_string_lossy();
+        if let Some(first) = names.insert(n.to_lowercase(), s) {
+            return Err(format!(
+                "Two items are both named \"{n}\" ({} and {}). Rename one, or archive the folders they are in.",
+                crate::safecopy::plain(&first.display().to_string()),
+                crate::safecopy::plain(&s.display().to_string())
+            ));
+        }
+    }
     let parent = out_file.parent().ok_or("Bad output path")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     // Build into a temp file, then rename, so a cancelled/failed run never leaves a half archive
@@ -3179,7 +3284,22 @@ pub fn create(
         args.push(s.as_os_str().to_owned());
     }
     let res = run_with_progress(exe, &args, jobs, job_id, had_pw, progress);
-    if let Err(e) = res.map(|_| ()) {
+    // 7-Zip skips a file it can't read (open in another program, no permission) and still writes the
+    // rest with only a warning. An archive that quietly misses files is worse than none.
+    let res = res.and_then(|skipped| {
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        let more = match skipped.len().saturating_sub(5) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        Err(format!(
+            "The archive was not created because some files couldn't be read: {}{more}. Close any program using them and try again.",
+            skipped[..skipped.len().min(5)].join(" · ")
+        ))
+    });
+    if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
