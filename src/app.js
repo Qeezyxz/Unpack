@@ -1574,7 +1574,7 @@ function renderXbox() {
   const crumbs = ["/", ...X.path.split("/").filter(Boolean)];
   const browser = X.entries === null ? `<div class="preview-empty lib-empty">${XBOX_ART}<div><strong>Connect to your console</strong><br>Turn on the FTP server in Aurora (or run XeXMenu / DashLaunch), enter the IP shown on the console and press Connect. Default login: xboxftp / xboxftp.</div></div>`
     : `<div class="xb-crumbs">${crumbs.map((s, k) => `<button class="chip" data-xb-crumb="${k}" type="button">${escapeHtml(k ? s : "Console")}</button>`).join("<span class=meta>›</span>")}</div>
-      <ul class="xb-list" data-scroll="${escapeHtml(X.path)}">${X.entries.length ? X.entries.map((e, k) => `<li>${e.is_dir ? `<button class="xb-dir" data-xb-open="${k}" type="button">${icon("folder")} ${escapeHtml(e.name)}</button>` : `<span class="xb-file">${icon("file")} ${escapeHtml(e.name)}</span><span class="meta">${formatBytes(e.size)}</span>`}${X.path !== "/" ? `<button class="btn btn-quiet btn-sm" data-xb-ren="${k}" type="button" title="Rename">Ren</button><button class="btn btn-quiet btn-sm" data-xb-del="${k}" type="button" title="Delete">Del</button>` : ""}</li>`).join("") : `<li class="meta">Empty folder</li>`}</ul>`;
+      <ul class="xb-list" data-scroll="${escapeHtml(X.path)}">${X.entries.length ? X.entries.map((e, k) => `<li>${e.is_dir ? `<button class="xb-dir" data-xb-open="${k}" type="button">${icon("folder")} ${escapeHtml(e.name)}</button>` : `<span class="xb-file">${icon("file")} ${escapeHtml(e.name)}</span><span class="meta xb-size">${formatBytes(e.size)}</span>`}${X.path !== "/" ? `<button class="btn btn-quiet btn-sm" data-xb-ren="${k}" type="button" aria-label="Rename ${escapeHtml(e.name)}">Rename</button><button class="btn btn-quiet btn-sm" data-xb-del="${k}" type="button" aria-label="Delete ${escapeHtml(e.name)}">Delete</button>` : ""}</li>`).join("") : `<li class="meta">Empty folder</li>`}</ul>`;
   const sends = X.sends.map((s, i) => { const last = N.settings.xboxLastDest[s.kind]; const lock = s.running ? "disabled" : ""; return `<div class="xb-send" data-xb-item="${i}">
       <div class="xb-send-head"><strong title="${escapeHtml(s.src)}">${escapeHtml(s.name)}</strong>
         <select data-xb-kind="${i}" ${lock} aria-label="Type">${Object.entries(XBOX_KINDS).map(([k, v]) => `<option value="${k}" ${s.kind === k ? "selected" : ""}>${escapeHtml(v)}</option>`).join("")}</select>
@@ -1595,13 +1595,13 @@ function renderXbox() {
   return `<div class="overlay" data-xb-overlay><div class="dialog dialog-xl" data-xbox role="dialog" aria-modal="true" aria-labelledby="xb-h">
     <h3 id="xb-h">${SV(18, 18, ICONS.xbox)} Send to Xbox <span class="meta meta-h">FTP over WiFi / LAN</span></h3>
     <div class="xb-con">
-      ${X.consoles.length ? `<select data-xb-saved aria-label="Saved consoles"><option value="">Saved consoles…</option>${X.consoles.map((k, j) => `<option value="${j}">${escapeHtml(k.name)} · ${escapeHtml(k.host)}</option>`).join("")}</select>` : ""}
-      <input data-xb-f="name" value="${escapeHtml(c.name)}" class="inp-w8" placeholder="Name" aria-label="Console name"/>
-      <input data-xb-f="host" value="${escapeHtml(c.host)}" class="inp-w13" placeholder="Console IP, e.g. 192.168.1.50" aria-label="Console IP"/>
-      <input data-xb-f="port" value="${escapeHtml(String(c.port))}" class="inp-w4" aria-label="Port" inputmode="numeric"/>
-      <input data-xb-f="user" autocomplete="off" value="${escapeHtml(c.user)}" class="inp-w7" aria-label="FTP user"/>
-      <input data-xb-f="pass" type="password" autocomplete="off" value="${escapeHtml(c.pass)}" class="inp-w7" aria-label="FTP password"/>
-      <label class="meta" title="Use 2 transfers at once if the console's FTP server allows a second connection (falls back to 1 automatically)"><input type="checkbox" data-xb-parallel ${c.parallel ? "checked" : ""}/> 2 at once</label>
+      ${X.consoles.length ? `<label>Saved consoles<select data-xb-saved aria-label="Saved consoles"><option value="">Pick one…</option>${X.consoles.map((k, j) => `<option value="${j}">${escapeHtml(k.name)} · ${escapeHtml(k.host)}</option>`).join("")}</select></label>` : ""}
+      <label>Name<input data-xb-f="name" value="${escapeHtml(c.name)}" class="inp-w8" placeholder="Name" aria-label="Console name"/></label>
+      <label>Console IP<input data-xb-f="host" value="${escapeHtml(c.host)}" class="inp-w13" placeholder="e.g. 192.168.1.50" aria-label="Console IP"/></label>
+      <label>Port<input data-xb-f="port" value="${escapeHtml(String(c.port))}" class="inp-w4" aria-label="Port" inputmode="numeric"/></label>
+      <label>User<input data-xb-f="user" autocomplete="off" value="${escapeHtml(c.user)}" class="inp-w7" aria-label="FTP user"/></label>
+      <label>Password<input data-xb-f="pass" type="password" autocomplete="off" value="${escapeHtml(c.pass)}" class="inp-w7" aria-label="FTP password"/></label>
+      <label class="meta xb-check" title="Use 2 transfers at once if the console's FTP server allows a second connection (falls back to 1 automatically)"><input type="checkbox" data-xb-parallel ${c.parallel ? "checked" : ""}/> 2 at once</label>
       <button class="btn btn-primary btn-sm" data-xb-connect type="button" ${X.busy ? "disabled" : ""} title="Log in and list the console's drives">${X.busy ? `<span class="spin">◌</span>` : ""} Connect / Test</button>
       <button class="btn btn-secondary btn-sm" data-xb-save type="button">Save console</button>
       <button class="btn btn-quiet btn-sm" data-xb-lan type="button" title="Scan your LAN for FTP (opt-in)">Discover LAN</button>
@@ -3122,7 +3122,7 @@ function renderGod() {
   const verify = g.verifyPath ? `<div class="meta" data-god-verify-out>${escapeHtml(g.verifyMsg || "")}</div>` : "";
   return `<div class="overlay"><div class="dialog dialog-wide" data-god>
     <h3>Xbox 360 ISO → GOD / extracted folder</h3>
-    <p>Turns Xbox 360 (and original Xbox) disc images into either Games on Demand (GOD) for HDD launch, or an extracted folder with <code>default.xex</code> and all game files (needed by many mods). Copy GOD Title-ID folders to <code>Content/0000000000000000/</code> (pick that folder, the <code>Content</code> folder or the drive itself as output and the game goes straight into <code>&lt;TitleID&gt;\\00007000</code>, with no "(GOD)" folder around it; another disc joins the same TitleID folder, and a disc that's already there is skipped), or extracted games to <code>Games\&lt;Name&gt;</code>. Only convert games you own.</p>
+    <p>Turns Xbox 360 (and original Xbox) disc images into either Games on Demand (GOD) for HDD launch, or an extracted folder with <code>default.xex</code> and all game files (needed by many mods). Copy GOD Title-ID folders to <code>Content/0000000000000000/</code> (pick that folder, the <code>Content</code> folder or the drive itself as output and the game goes straight into <code>&lt;TitleID&gt;\\00007000</code>, with no "(GOD)" folder around it; another disc joins the same TitleID folder, and a disc that's already there is skipped), or extracted games to <code>Games\\&lt;Name&gt;</code>. Only convert games you own.</p>
     <div class="cmp-list">${rows || `<div class="preview-empty">Add ISO files, or drop them onto the window.</div>`}</div>
     ${offer}
     <div class="actions actions-my08">
