@@ -141,9 +141,9 @@ const text = (sel) => p.evaluate((s) => document.querySelector(s)?.textContent |
 if (await p.$("[data-xb-shots-close]")) await click("[data-xb-shots-close]");
 await click("[data-xb-connect]");
 for (const name of ["Hdd1", "Games", "Tidy"]) {
-  const has = () => p.evaluate((n) => [...document.querySelectorAll("[data-xb-open]")].some((e) => e.textContent.trim() === n), name);
-  await until(has);
-  await p.evaluate((n) => [...document.querySelectorAll("[data-xb-open]")].find((e) => e.textContent.trim() === n).click(), name);
+  // Find and click in one step: a reload can redraw the list between two calls.
+  const open = () => p.evaluate((n) => { const e = [...document.querySelectorAll("[data-xb-open]")].find((x) => x.textContent.trim() === n); e?.click(); return !!e; }, name);
+  check("console folder " + name + " opens", await until(open));
 }
 await until(async () => /a\.txt/.test(await text(".xb-list")));
 refuse.push(true);
