@@ -1627,12 +1627,12 @@ async function xboxSavePickMeta() {
 async function xboxBackupSave() {
   const X = xboxView, meta = await xboxSavePickMeta();
   if (!meta) return;
-  const dest = await N.pickFolder("Save backup into this folder on your PC");
+  const dest = await N.pickFolder("Save the backup in this folder (a new dated folder is made inside it)");
   if (!dest) return;
   X.status = "Backing up save from console…"; render();
   try {
-    const r = await N.invoke("saves_backup", { ...xboxCon(), ...meta, dest });
-    toast(`Backed up ${r.files} file${r.files === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.dest}`);
+    const r = await N.invoke("saves_backup", { args: { ...xboxCon(), ...meta, dest } });
+    toast(`Backed up ${r.files} file${r.files === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.dest}${r.folders_skipped ? `. ${r.folders_skipped} folder${r.folders_skipped === 1 ? " was" : "s were"} not copied` : ""}`);
     X.status = "";
   } catch (err) { showError(xboxError(err)); X.status = ""; }
   render();
@@ -1640,12 +1640,12 @@ async function xboxBackupSave() {
 async function xboxRestoreSave() {
   const X = xboxView, meta = await xboxSavePickMeta();
   if (!meta) return;
-  const src = await N.pickFolder("Pick the folder that contains the save files to restore");
+  const src = await N.pickFolder("Pick the dated backup folder that holds the save files to restore");
   if (!src) return;
-  if (!confirm("Restore uploads these files to the console. Any existing save files there are moved into a .unpack-save-backup folder on the console first, then sizes are verified. Continue?")) return;
+  if (!await confirm("Restore uploads these files to the console. Any existing save files there are moved into a .unpack-save-backup folder on the console first, then sizes are verified. Continue?")) return;
   X.status = "Restoring save to console…"; render();
   try {
-    const r = await N.invoke("saves_restore", { ...xboxCon(), ...meta, src });
+    const r = await N.invoke("saves_restore", { args: { ...xboxCon(), ...meta, src } });
     for (const msg of r.recovered || []) showMigrationNotice(msg);
     const extra = r.backed_up ? ` ${r.backed_up} existing file${r.backed_up === 1 ? "" : "s"} backed up on console (${r.backup_remote}).` : "";
     toast(`Restored ${r.uploaded} file${r.uploaded === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.remote}.${extra}`);
@@ -1659,7 +1659,7 @@ async function xboxOpenScreenshots() {
   if (!drive || X.entries === null) { toast("Connect to the console first."); return; }
   X.shotsBusy = true; X.shots = { drive, list: [], thumbs: {} }; render();
   try {
-    const list = await N.invoke("screenshots_list", { ...xboxCon(), drive });
+    const list = await N.invoke("screenshots_list", { args: { ...xboxCon(), drive } });
     X.shots = { drive, list, thumbs: {} };
     if (!list.length) toast("No screenshots found in Aurora folders on this drive.");
   } catch (err) { X.shots = null; showError(xboxError(err)); }
@@ -1672,7 +1672,7 @@ async function xboxPullScreenshots() {
   if (!dest) return;
   X.shotsBusy = true; render();
   try {
-    const r = await N.invoke("screenshots_pull", { ...xboxCon(), shots: X.shots.list, dest });
+    const r = await N.invoke("screenshots_pull", { args: { ...xboxCon(), shots: X.shots.list, dest } });
     toast(`Saved ${r.files} screenshot${r.files === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.dest}`);
     // Thumbnails come from the exact bytes Rust saved (a taken name is saved as name-2.png),
     // so a renamed copy never shows the old file (R21 L3).
@@ -1733,12 +1733,12 @@ function bindXbox() {
   root.querySelector("[data-xb-lan]")?.addEventListener("click", async () => {
     X.status = "Scanning LAN…"; render();
     try {
-      const found = await N.invoke("lan_discover", { host: X.con.host || null, port: X.con.port || 21 });
+      const found = await N.invoke("lan_discover", { host: X.con.host || null, port: Number(X.con.port) || 21 });
       if (!found.length) { toast("No FTP servers found on this LAN."); X.status = ""; render(); return; }
       const hit = found[0];
       X.con.host = hit.host;
       if (hit.port) X.con.port = hit.port;
-      toast(`Found ${hit.host}:${hit.port || 21}`);
+      toast(found.length > 1 ? `Found ${found.length} FTP servers (${found.map((f) => f.host).join(", ")}). Trying ${hit.host}; if that isn't the console, type the right IP.` : `Found ${hit.host}:${hit.port || 21}`);
       xboxBrowse("/");
     } catch (err) { toast(String(err?.message || err)); X.status = ""; render(); }
   });
@@ -1759,10 +1759,10 @@ function bindXbox() {
       const segs = X.path.split("/").filter(Boolean);
       if (segs.length < 2) { toast("Pick a folder inside a drive, not the drive root."); return; }
       const newName = prompt("Rename to", e.name);
-      if (!newName || newName.includes("/")) return;
+      if (!newName?.trim() || /[\\/]/.test(newName) || newName.trim() === e.name) return;
       const from = (X.path === "/" ? "" : X.path) + "/" + e.name;
       const to = (X.path === "/" ? "" : X.path) + "/" + newName.trim();
-      if (!confirm(`Rename ${e.name} to ${newName}?`)) return;
+      if (!await confirm(`Rename ${e.name} to ${newName}?`)) return;
       try {
         await N.invoke("ftp_rename", { ...xboxCon(), from, to });
         xboxBrowse(X.path);
@@ -1774,10 +1774,11 @@ function bindXbox() {
       const e = X.entries[+b.dataset.xbDel];
       if (!e) return;
       if (/^launch\.ini$/i.test(e.name)) { toast("launch.ini can't be deleted."); return; }
+      if (e.is_dir) { toast("Unpack only deletes single files on the console. Delete folders in Aurora."); return; }
       const segs = X.path.split("/").filter(Boolean);
       if (segs.length < 2) { toast("Can't delete drive roots."); return; }
       const path = (X.path === "/" ? "" : X.path) + "/" + e.name;
-      if (!confirm(`Delete ${e.name} on the console? This can't be undone.`)) return;
+      if (!await confirm(`Delete ${e.name} on the console? This can't be undone.`)) return;
       try {
         await N.invoke("ftp_delete", { ...xboxCon(), path });
         xboxBrowse(X.path);
@@ -3387,7 +3388,8 @@ const DROP_ART = `<svg viewBox="0 0 168 112" aria-hidden="true"><defs><linearGra
 // ---- Settings panel ----
 const SETTINGS_EXPORT_KEYS = ["destMode", "destPath", "autoIso", "delIso", "autoDlc", "autoTu", "moveDlc", "libraries", "mods", "modNames", "theme", "notify", "links", "consoles", "xboxLastDest", "xboxDrives", "maxJobs", "nested", "discord", "dlMaxGb", "companionDisc", "releaseCheck", "coverNet", "destPresets", "libSort", "libFilterKind", "libQuery"];
 async function exportSettings() {
-  const includePw = confirm("Include saved Xbox FTP passwords in the export file?\n\nAnyone with this file can log into your console. Leave them out unless you need a full backup.");
+  // The dialog plugin makes confirm() async in the app: always await it, or it counts as "yes".
+  const includePw = await confirm("Include saved Xbox FTP passwords in the export file?\n\nAnyone with this file can log into your console. Leave them out unless you need a full backup.");
   const data = { version: 1, exportedAt: new Date().toISOString(), settings: {} };
   for (const k of SETTINGS_EXPORT_KEYS) {
     const v = localStorage.getItem("unpack." + k);
@@ -3421,7 +3423,7 @@ function importSettings() {
       for (const [k, v] of Object.entries(plan.apply)) if (SETTINGS_EXPORT_KEYS.includes(k)) localStorage.setItem("unpack." + k, v);
       if (plan.optIns.length) {
         const names = { releaseCheck: "check for new Unpack versions", coverNet: "download cover art", discord: "Discord Rich Presence" };
-        if (confirm("This settings file turns on features that use the internet:\n\n- " + plan.optIns.map((k) => names[k] || k).join("\n- ") + "\n\nTurn them on?")) {
+        if (await confirm("This settings file turns on features that use the internet:\n\n- " + plan.optIns.map((k) => names[k] || k).join("\n- ") + "\n\nTurn them on?")) {
           for (const k of plan.optIns) localStorage.setItem("unpack." + k, "1");
         }
       }

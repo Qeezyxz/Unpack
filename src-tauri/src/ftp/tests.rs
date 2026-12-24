@@ -191,6 +191,8 @@ pub(crate) struct Fs {
     pub(crate) rnto_fail_times: usize,
     /// The next STOR keeps this many bytes, then the whole connection dies (Wi-Fi drop).
     pub(crate) stor_drop_after: Option<usize>,
+    /// The Nth RNTO is carried out, then the connection dies before its reply.
+    pub(crate) rnto_done_then_drop: usize,
     /// REST only counts when it is the command right before STOR/RETR (RFC 959).
     pub(crate) rest_strict: bool,
     /// REST answers 350 but STOR then writes from the start of the file.
@@ -443,6 +445,12 @@ fn serve(c: TcpStream, fs: &Arc<Mutex<Fs>>, size_cmd: bool, unix_list: bool) {
                     b.truncate(1);
                 }
                 f.files.insert(abs(&cwd, &arg), b);
+                if f.rnto_done_then_drop > 0 {
+                    f.rnto_done_then_drop -= 1;
+                    if f.rnto_done_then_drop == 0 {
+                        return;
+                    }
+                }
                 "250 ok".into()
             }
             "LIST" if fs.lock().unwrap().list_fail => {

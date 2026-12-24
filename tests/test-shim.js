@@ -41,6 +41,10 @@
     }
   };
   void pollEvents();
+  // Like tauri-plugin-dialog in the real app: confirm() returns a promise, so code that forgets
+  // to await it takes every answer as "yes".
+  const nativeConfirm = window.confirm.bind(window);
+  window.confirm = async (m) => nativeConfirm(m);
   let webviewDragDropCb = null;
   window.__TEST = { pick: [], folder: null, save: null, drop: null, calls: [], version: "1.7.4" };
   window.__TEST.drop = async (paths) => {

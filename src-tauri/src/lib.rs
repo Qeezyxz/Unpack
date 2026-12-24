@@ -1296,6 +1296,12 @@ fn set_taskbar_progress(app: AppHandle, pct: Option<u64>) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct SaveFilter {
+    name: String,
+    extensions: Vec<String>,
+}
+
 #[tauri::command]
 async fn pick_save(
     app: AppHandle,
@@ -1303,11 +1309,16 @@ async fn pick_save(
     picked_store: State<'_, picked_folders::PickedFolders>,
     title: String,
     default_path: Option<String>,
+    filters: Option<Vec<SaveFilter>>,
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let a = app.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || {
         let mut d = a.dialog().file().set_title(&title);
+        for f in filters.unwrap_or_default() {
+            let ext: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
+            d = d.add_filter(&f.name, &ext);
+        }
         if let Some(p) = default_path {
             d = d.set_file_name(p);
         }
@@ -1763,15 +1774,15 @@ async fn ftp_delete(
 }
 
 #[derive(serde::Deserialize)]
-struct SavesBackupArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    drive: String,
-    profile: String,
-    title_id: String,
-    dest: String,
+pub struct SavesBackupArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub drive: String,
+    pub profile: String,
+    pub title_id: String,
+    pub dest: String,
 }
 
 #[tauri::command]
@@ -1784,7 +1795,7 @@ async fn saves_backup(
     let remote = saves::profile_save_remote(&args.drive, &args.profile, &args.title_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "save backup")?;
-        saves::backup_folder(&con, &remote, &dest, &mut |_, f| {
+        saves::backup_save(&con, &remote, &dest, &mut |_, f| {
             let _ = f;
         })
     })
@@ -1793,15 +1804,15 @@ async fn saves_backup(
 }
 
 #[derive(serde::Deserialize)]
-struct SavesRestoreArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    drive: String,
-    profile: String,
-    title_id: String,
-    src: String,
+pub struct SavesRestoreArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub drive: String,
+    pub profile: String,
+    pub title_id: String,
+    pub src: String,
 }
 
 #[tauri::command]
@@ -1856,12 +1867,12 @@ async fn saves_recover(consoles: Vec<SavesRecoverConsole>) -> Result<Vec<String>
 }
 
 #[derive(serde::Deserialize)]
-struct ScreenshotsListArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    drive: String,
+pub struct ScreenshotsListArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub drive: String,
 }
 
 #[tauri::command]
@@ -1877,13 +1888,13 @@ async fn screenshots_list(args: ScreenshotsListArgs) -> Result<Vec<saves::Screen
 }
 
 #[derive(serde::Deserialize)]
-struct ScreenshotsPullArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    shots: Vec<saves::ScreenshotFile>,
-    dest: String,
+pub struct ScreenshotsPullArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub shots: Vec<saves::ScreenshotFile>,
+    pub dest: String,
 }
 
 #[tauri::command]

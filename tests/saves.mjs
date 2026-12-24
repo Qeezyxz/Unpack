@@ -100,8 +100,9 @@ await until(async () => await p.evaluate(() => !!document.querySelector("[data-x
 prompts.push("0000000000000000", "4D5307E6");
 await p.evaluate(() => { window.__TEST.folder = window.__SAVES.backup; });
 await click("[data-xb-save-back]");
-await until(() => fs.existsSync(LOCAL + "/backup/profile.sav"));
-check("save backup downloads file", fs.readFileSync(LOCAL + "/backup/profile.sav", "utf8") === "OLD-CONSOLE-SAVE");
+const backups = () => fs.readdirSync(LOCAL + "/backup").filter((n) => /^4D5307E6 save \d{8}-\d{6}Z$/.test(n));
+await until(() => backups().length === 1);
+check("save backup downloads file into its own folder", backups().length === 1 && fs.readFileSync(`${LOCAL}/backup/${backups()[0]}/profile.sav`, "utf8") === "OLD-CONSOLE-SAVE", fs.readdirSync(LOCAL + "/backup").join());
 
 // Restore save (backs up old on console, uploads new)
 prompts.push("0000000000000000", "4D5307E6");

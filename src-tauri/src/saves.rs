@@ -8,6 +8,10 @@ use serde::Serialize;
 
 use crate::ftp::{self, Console, Ftp};
 
+/// Largest save file handled (it is held in memory to be hashed and size-checked).
+const SAVE_MAX: usize = 512 << 20;
+/// Files Windows / macOS drop into folders; never part of a save.
+const NOT_SAVES: &[&str] = &["desktop.ini", "thumbs.db", ".ds_store"];
 const IMG_EXT: &[&str] = &[".png", ".jpg", ".jpeg", ".bmp"];
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -21,6 +25,9 @@ pub struct SaveBackupResult {
     /// else "". Built from the exact bytes written to `paths[i]` (R21 L3).
     #[serde(default)]
     pub thumbs: Vec<String>,
+    /// Save backup only: folders inside the save folder that were not copied.
+    #[serde(default)]
+    pub folders_skipped: usize,
 }
 
 fn b64(data: &[u8]) -> String {
@@ -87,8 +94,11 @@ pub fn profile_save_remote(drive: &str, profile: &str, title_id: &str) -> Result
         return Err("Title ID must be 8 hex characters.".into());
     }
     let prof = profile.trim();
-    if prof.is_empty() || prof.contains('/') || prof.contains('\\') {
+    if ftp::check_segment(prof).is_err() {
         return Err("Profile folder must be a single name like 0000000000000000.".into());
+    }
+    if !ftp::is_drive(drive) {
+        return Err("Pick a drive (like Hdd1 or Usb0).".into());
     }
     Ok(vec![
         drive.to_string(),
@@ -118,13 +128,17 @@ pub fn screenshot_folder_candidates(drive: &str) -> Vec<Vec<String>> {
 
 /// List image files in known Aurora screenshot folders (read-only LIST).
 pub fn list_screenshots(con: &Console, drive: &str) -> Result<Vec<ScreenshotFile>, String> {
+    if !ftp::is_drive(drive) {
+        return Err("Pick a drive (like Hdd1 or Usb0).".into());
+    }
     let mut ftp = Ftp::connect(con.addr, &con.user, &con.pass)?;
     let mut out = vec![];
     for segs in screenshot_folder_candidates(drive) {
-        let entries = match ftp.list(&segs) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        // A missing folder is normal; a failed listing isn't "no screenshots".
+        if !ftp.cwd(&segs)? {
+            continue;
+        }
+        let entries = ftp.list(&segs)?;
         for e in entries {
             if e.is_dir || !is_image(&e.name) {
                 continue;
@@ -236,7 +250,13 @@ fn write_new_unique(local: &Path, data: &[u8], canon: &Path) -> Result<PathBuf, 
                         format!("{} changed during the transfer; stopped.", dir.display())
                     }));
                 }
-                f.write_all(data).map_err(|e| e.to_string())?;
+                // Flush to disk before calling it saved (it may be a USB stick), and don't leave a
+                // half-written file behind under a real name.
+                if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&t);
+                    return Err(format!("Couldn't write {}: {e}", t.display()));
+                }
                 return Ok(t);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -297,6 +317,7 @@ pub fn pull_screenshots(
         dest: dest.display().to_string(),
         paths,
         thumbs,
+        folders_skipped: 0,
     })
 }
 
@@ -322,9 +343,12 @@ pub fn backup_folder(
         let segs = remote.iter().chain([&e.name]).cloned().collect::<Vec<_>>();
         let local = ftp::local_child(dest, &e.name)?;
         progress(((i * 100) / nfiles) as u32, &e.name);
-        let cap = (e.size as usize).clamp(1, 64 << 20);
+        if e.size > SAVE_MAX as u64 {
+            return Err(format!("{} is larger than 512 MB, too big for a save backup.", e.name));
+        }
+        let cap = (e.size as usize).clamp(1, SAVE_MAX);
         let data = ftp.retr(&segs, cap, false)?;
-        if e.size > 0 && data.len() as u64 != e.size {
+        if data.len() as u64 != e.size {
             return Err(format!(
                 "Save file {} incomplete (got {} bytes, expected {}).",
                 e.name,
@@ -344,7 +368,60 @@ pub fn backup_folder(
         dest: dest.display().to_string(),
         paths,
         thumbs: vec![],
+        folders_skipped: entries.iter().filter(|e| e.is_dir).count(),
     })
+}
+
+/// Back up a save into its own new folder inside `parent`: `<TitleID> save <UTC date and time>`.
+/// Backups made into one folder would otherwise pile up as `name-2`, `name-3`, and a later restore
+/// would send the oldest one back under the real name. The folder is called `… .partial` until every
+/// file has arrived, so a backup that stopped half-way can't be mistaken for a good one.
+pub fn backup_save(
+    con: &Console,
+    remote: &[String],
+    parent: &Path,
+    progress: &mut dyn FnMut(u32, &str),
+) -> Result<SaveBackupResult, String> {
+    real_dest(parent)?;
+    let tid = remote.iter().rev().nth(1).cloned().unwrap_or_default();
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let base = format!("{tid} save {}", crate::catalog::install::stamp(secs));
+    let taken = |p: &Path| fs::symlink_metadata(p).is_ok();
+    let (done, part) = (1..1000)
+        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+        .map(|n| (parent.join(&n), parent.join(format!("{n}.partial"))))
+        .find(|(d, p)| !taken(d) && !taken(p))
+        .ok_or("Too many backups with the same name in that folder.")?;
+    fs::create_dir(&part).map_err(|e| format!("Cannot create {}: {e}", part.display()))?;
+    let r = backup_folder(con, remote, &part, progress).and_then(|r| {
+        if r.files == 0 {
+            return Err(format!(
+                "There are no save files in {} on the console. Check the profile folder and TitleID.",
+                ftp::join_remote(remote)
+            ));
+        }
+        fs::rename(&part, &done)
+            .map_err(|e| format!("The files were saved, but the backup folder couldn't be renamed: {e}"))?;
+        Ok(r)
+    });
+    match r {
+        Ok(mut r) => {
+            r.dest = crate::safecopy::plain(&done.display().to_string());
+            for p in &mut r.paths {
+                if let Some(n) = Path::new(p.as_str()).file_name() {
+                    *p = done.join(n).display().to_string();
+                }
+            }
+            Ok(r)
+        }
+        Err(e) => {
+            // Only this run's own folder, which it created above.
+            if !is_link(&part) {
+                let _ = fs::remove_dir_all(&part);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// R22 L(a): local record of a restore in progress, so a crash between "live save moved to the
@@ -443,7 +520,7 @@ pub fn recover_pending(con: &Console) -> Result<Vec<String>, String> {
         let d = seg(&j.remote, name);
         match ftp.size_of(&d)? {
             Some(n) if n == *size => {
-                let data = ftp.retr(&d, (*size as usize).clamp(1, 64 << 20), false)?;
+                let data = ftp.retr(&d, (*size as usize).clamp(1, SAVE_MAX), false)?;
                 Ok(Some(data.len() as u64 == *size && sha256_hex(&data) == *hash))
             }
             _ => Ok(Some(false)),
@@ -579,9 +656,20 @@ fn restore_inner(
                 .filter(|t| t.is_file())
                 .map(|_| (e.path(), e.metadata().map(|m| m.len()).unwrap_or(0)))
         })
+        .filter(|(p, _)| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            !NOT_SAVES.contains(&n.as_str())
+        })
         .collect();
     if locals.is_empty() {
-        return Err("That folder has no files to restore.".into());
+        return Err("That folder has no files to restore. Pick the backup folder itself (named like \"4D5307E6 save 20261224-185200Z\"), not the folder it's in.".into());
+    }
+    // Check every name and size before anything on the console is touched.
+    for (p, len) in &locals {
+        ftp::check_segment(&p.file_name().unwrap_or_default().to_string_lossy())?;
+        if *len > SAVE_MAX as u64 {
+            return Err(format!("{} is larger than 512 MB; that isn't a save file.", p.display()));
+        }
     }
     let recovered = recover_pending(con).map_err(|e| {
         format!("An earlier save restore on this console was interrupted and couldn't be repaired yet ({e}). Nothing new was changed; try again.")
@@ -668,14 +756,16 @@ fn restore_inner(
                 if ftp.size_of(&to)?.is_some() {
                     return Err(format!("{} already exists; not overwriting it.", ftp::join_remote(&to)));
                 }
-                ftp.rename(&dest_segs, &to)?;
+                // Noted before the rename: if the connection drops here, the console may have done
+                // it without being able to say so, and the rollback has to look.
                 moved.push(name.clone());
+                ftp.rename(&dest_segs, &to)?;
             }
             if ftp.size_of(&dest_segs)?.is_some() {
                 return Err(format!("{} appeared on the console during the restore; not replacing it.", name));
             }
-            ftp.rename(&part_segs, &dest_segs)?;
             created.push(name.clone());
+            ftp.rename(&part_segs, &dest_segs)?;
             match ftp.size_of(&dest_segs)? {
                 Some(n) if n == *len => {}
                 _ => return Err(format!("Size check failed for {} after the rename.", name)),
@@ -692,7 +782,12 @@ fn restore_inner(
             for (local, _) in &locals {
                 let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let part = remote.iter().chain([&ftp::part_name(&name)]).cloned().collect::<Vec<_>>();
-                let _ = f.dele(&part);
+                // The .part is still there: the rename into place never happened, so whatever has
+                // the real name isn't this upload.
+                if f.size_of(&part)?.is_some() {
+                    created.retain(|n| *n != name);
+                    let _ = f.dele(&part);
+                }
             }
             for name in &created {
                 let d = remote.iter().chain([name]).cloned().collect::<Vec<_>>();
@@ -701,6 +796,9 @@ fn restore_inner(
             for name in &moved {
                 let d = remote.iter().chain([name]).cloned().collect::<Vec<_>>();
                 let b = backup_segs.iter().chain([name]).cloned().collect::<Vec<_>>();
+                if f.size_of(&b)?.is_none() {
+                    continue; // never moved: the original is still in place
+                }
                 if f.size_of(&d)?.is_some() {
                     f.dele(&d)?;
                 }
@@ -780,6 +878,85 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(f.files.get(&backed).unwrap(), b"OLD-SAVE-DATA");
+    }
+
+    /// The connection dies while the console is renaming; it did the rename but couldn't say so.
+    /// Rolling back has to look at the console instead of trusting what was confirmed.
+    #[test]
+    fn lost_rename_reply_still_puts_the_original_back() {
+        let save = "/Hdd1/Content/0000000000000000/4D5307E6/00000001";
+        // after the original moved to the backup / after the new file got the real name
+        for to in ["original moved", "new file in place"] {
+            let fx = fake(true, true);
+            put_fake(&fx, &format!("{save}/a.sav"), b"ORIGINAL");
+            fx.fs.lock().unwrap().rnto_done_then_drop = if to == "original moved" { 1 } else { 2 };
+            let td = TmpDir::new("saves-lost-reply");
+            fs::write(td.path().join("a.sav"), b"NEW").unwrap();
+            let remote = profile_save_remote("Hdd1", "0000000000000000", "4D5307E6").unwrap();
+            let e = restore_folder(&con(fx.port), &remote, td.path(), &mut |_, _| {}).unwrap_err();
+            assert!(e.contains("put back"), "{to}: {e}");
+            let f = fx.fs.lock().unwrap();
+            assert_eq!(f.files.get(&format!("{save}/a.sav")).map(|v| &v[..]), Some(&b"ORIGINAL"[..]), "{to}");
+            assert!(!f.files.keys().any(|k| k.ends_with(".part")), "{to}");
+        }
+    }
+
+    #[test]
+    fn each_backup_gets_its_own_folder_and_restores_cleanly() {
+        let fx = fake(true, true);
+        let save = "/Hdd1/Content/0000000000000000/4D5307E6/00000001";
+        put_fake(&fx, &format!("{save}/a.sav"), b"FIRST");
+        let td = TmpDir::new("saves-own-folder");
+        let remote = profile_save_remote("Hdd1", "0000000000000000", "4D5307E6").unwrap();
+        let c = con(fx.port);
+        let one = backup_save(&c, &remote, td.path(), &mut |_, _| {}).unwrap();
+        put_fake(&fx, &format!("{save}/a.sav"), b"SECOND");
+        let two = backup_save(&c, &remote, td.path(), &mut |_, _| {}).unwrap();
+        assert_ne!(one.dest, two.dest);
+        assert_eq!(fs::read(Path::new(&one.dest).join("a.sav")).unwrap(), b"FIRST");
+        assert_eq!(fs::read(&two.paths[0]).unwrap(), b"SECOND");
+        fs::write(Path::new(&two.dest).join("desktop.ini"), b"x").unwrap();
+        assert_eq!(restore_folder(&c, &remote, Path::new(&two.dest), &mut |_, _| {}).unwrap().uploaded, 1);
+        let e = restore_folder(&c, &remote, td.path(), &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("Pick the backup folder itself"), "{e}");
+    }
+
+    #[test]
+    fn failed_or_empty_backup_leaves_nothing_behind() {
+        let fx = fake(true, true);
+        let save = "/Hdd1/Content/0000000000000000/4D5307E6/00000001";
+        put_fake(&fx, &format!("{save}/a.sav"), b"DATA-DATA");
+        put_fake(&fx, "/Hdd1/Content/0000000000000000/4D5307E7/00000001/x/y", b"1");
+        fx.fs.lock().unwrap().dirs.insert("/Hdd1/Content/0000000000000000/4D5307E7/00000001".into());
+        let td = TmpDir::new("saves-failed-backup");
+        let c = con(fx.port);
+        let empty = profile_save_remote("Hdd1", "0000000000000000", "4D5307E7").unwrap();
+        assert!(backup_save(&c, &empty, td.path(), &mut |_, _| {}).unwrap_err().contains("no save files"));
+        fx.fs.lock().unwrap().retr_cut = true;
+        let remote = profile_save_remote("Hdd1", "0000000000000000", "4D5307E6").unwrap();
+        assert!(backup_save(&c, &remote, td.path(), &mut |_, _| {}).is_err());
+        assert_eq!(fs::read_dir(td.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restore_checks_names_before_touching_the_console() {
+        let fx = fake(true, true);
+        let td = TmpDir::new("saves-badname");
+        fs::write(td.path().join("ok.sav"), b"1").unwrap();
+        fs::write(td.path().join(format!("{}.sav", "n".repeat(50))), b"1").unwrap();
+        let remote = profile_save_remote("Hdd1", "0000000000000000", "4D5307E6").unwrap();
+        assert!(restore_folder(&con(fx.port), &remote, td.path(), &mut |_, _| {}).unwrap_err().contains("42"));
+        assert!(fx.fs.lock().unwrap().log.is_empty());
+        assert!(profile_save_remote("../x", "0000000000000000", "4D5307E6").is_err());
+        assert!(profile_save_remote("Hdd1", "..", "4D5307E6").is_err());
+    }
+
+    #[test]
+    fn failed_screenshot_listing_is_not_called_empty() {
+        let fx = fake(true, true);
+        put_fake(&fx, "/Hdd1/Aurora/Screenshots/a.png", &[1]);
+        fx.fs.lock().unwrap().list_fail = true;
+        assert!(list_screenshots(&con(fx.port), "Hdd1").is_err());
     }
 
     #[test]
