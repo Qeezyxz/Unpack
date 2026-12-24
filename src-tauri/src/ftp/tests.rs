@@ -189,6 +189,16 @@ pub(crate) struct Fs {
     /// RNTO to this exact path answers 550, `rnto_fail_times` times (R12 HIGH-1).
     pub(crate) rnto_fail_to: Option<String>,
     pub(crate) rnto_fail_times: usize,
+    /// The next STOR keeps this many bytes, then the whole connection dies (Wi-Fi drop).
+    pub(crate) stor_drop_after: Option<usize>,
+    /// REST only counts when it is the command right before STOR/RETR (RFC 959).
+    pub(crate) rest_strict: bool,
+    /// REST answers 350 but STOR then writes from the start of the file.
+    pub(crate) rest_lies: bool,
+    /// CWD answers "421 busy" for this path.
+    pub(crate) cwd_busy: Option<String>,
+    /// The final RETR reply is 426 after half the data.
+    pub(crate) retr_cut: bool,
     /// Generic fault injection (R13): first matching fault fires and counts down.
     pub(crate) faults: Vec<Fault>,
 }
@@ -324,7 +334,13 @@ fn serve(c: TcpStream, fs: &Arc<Mutex<Fs>>, size_cmd: bool, unix_list: bool) {
             }
             None => {}
         }
+        if fs.lock().unwrap().rest_strict && !matches!(cmd.as_str(), "REST" | "STOR" | "RETR") {
+            rest = 0;
+        }
         let reply = match cmd.as_str() {
+            "CWD" if fs.lock().unwrap().cwd_busy.as_deref() == Some(arg.as_str()) => {
+                "421 busy".into()
+            }
             "USER" => "331 pw".into(),
             "PASS" => {
                 if arg == "xboxftp" {
@@ -381,13 +397,15 @@ fn serve(c: TcpStream, fs: &Arc<Mutex<Fs>>, size_cmd: bool, unix_list: bool) {
                         let _ = w.write_all(b"150 sending\r\n");
                         let (mut d, _) = pasv.take().unwrap().accept().unwrap();
                         let _ = d.set_write_timeout(Some(Duration::from_secs(2)));
+                        let cut = fs.lock().unwrap().retr_cut;
+                        let b = if cut { b[..b.len() / 2].to_vec() } else { b };
                         for c in b[rest.min(b.len())..].chunks(64 << 10) {
                             if d.write_all(c).is_err() {
                                 break;
                             }
                         }
                         rest = 0;
-                        "226 done".into()
+                        if cut { "426 aborted" } else { "226 done" }.into()
                     }
                 }
             }
@@ -485,9 +503,21 @@ fn serve(c: TcpStream, fs: &Arc<Mutex<Fs>>, size_cmd: bool, unix_list: bool) {
                 let _ = w.write_all(b"150 send\r\n");
                 let (mut d, _) = pasv.take().unwrap().accept().unwrap();
                 let mut buf = vec![];
-                let _ = d.read_to_end(&mut buf);
                 let p = abs(&cwd, &arg);
+                let drop_after = fs.lock().unwrap().stor_drop_after.take();
+                if let Some(n) = drop_after {
+                    let _ = (&mut d).take(n as u64).read_to_end(&mut buf);
+                    let mut f = fs.lock().unwrap();
+                    let e = f.files.entry(p).or_default();
+                    e.truncate(rest);
+                    e.extend(buf);
+                    return;
+                }
+                let _ = d.read_to_end(&mut buf);
                 let mut f = fs.lock().unwrap();
+                if f.rest_lies {
+                    rest = 0;
+                }
                 let e = f.files.entry(p).or_default();
                 e.truncate(rest);
                 e.extend(buf);
@@ -1453,4 +1483,159 @@ fn r22_info_device_names_with_superscripts_and_conin() {
     for ok in ["COM10.png", "CONINX.txt", "console.png", "CLOCK.txt", "com.png"] {
         assert!(check_local_name(ok).is_ok(), "{ok}");
     }
+}
+
+fn plain_send(f: &Fake, src: &Path) -> Result<SendResult, String> {
+    send(&con(f.port), src, &segs("/Usb0"), false, false, &mut |_, _| {}, &|| false)
+}
+
+/// The whole connection dies in the middle of an upload: Unpack reconnects by itself and carries
+/// on from what the console kept, not from zero.
+#[test]
+fn dropped_connection_reconnects_and_resumes() {
+    let f = fake(true, true);
+    let d = tmp("drop-resume");
+    let data: Vec<u8> = (0..9_000_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(d.join("m.bin"), &data).unwrap();
+    f.fs.lock().unwrap().stor_drop_after = Some(3_000_000);
+    let r = plain_send(&f, &d.join("m.bin")).unwrap();
+    assert_eq!((r.sent, r.resumed, r.bytes), (1, 1, 6_000_000));
+    let g = f.fs.lock().unwrap();
+    assert_eq!(g.files["/Usb0/m.bin"], data);
+    assert!(g.log.iter().any(|l| l == "REST 3000000"), "{:?}", g.log);
+}
+
+/// Same drop, but the console stays away: the job fails, and pressing Resume later continues.
+#[test]
+fn record_survives_a_connection_that_never_came_back() {
+    let f = fake(true, true);
+    let d = tmp("drop-later");
+    let data: Vec<u8> = (0..9_000_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(d.join("m.bin"), &data).unwrap();
+    {
+        let mut g = f.fs.lock().unwrap();
+        g.stor_drop_after = Some(3_000_000);
+        let mut fault = Fault::new("USER", "*", true, RECONNECT_MS.len());
+        fault.after = Some("STOR".into());
+        g.faults.push(fault);
+    }
+    let e = plain_send(&f, &d.join("m.bin")).unwrap_err();
+    assert!(is_drop(&e), "{e}");
+    let r = plain_send(&f, &d.join("m.bin")).unwrap();
+    assert_eq!((r.resumed, r.bytes), (1, 6_000_000));
+    assert_eq!(f.fs.lock().unwrap().files["/Usb0/m.bin"], data);
+}
+
+/// The reply to the rename got lost, but the rename itself went through: that's a finished file.
+#[test]
+fn drop_right_after_the_rename_counts_as_sent() {
+    let f = fake(true, true);
+    let d = tmp("drop-rnto");
+    std::fs::write(d.join("a.bin"), vec![7u8; 5000]).unwrap();
+    {
+        let mut fault = Fault::new("SIZE", "/Usb0/a.bin", true, 1);
+        fault.after = Some("RNTO".into());
+        f.fs.lock().unwrap().faults.push(fault);
+    }
+    let r = plain_send(&f, &d.join("a.bin")).unwrap();
+    assert_eq!(r.sent, 1);
+    let g = f.fs.lock().unwrap();
+    assert_eq!(g.files["/Usb0/a.bin"].len(), 5000);
+    assert_eq!(g.log.iter().filter(|l| l.starts_with("STOR")).count(), 1);
+}
+
+#[test]
+fn rest_is_sent_right_before_stor() {
+    let (f, d, data, partial) = r11_cancelled("rest-order");
+    f.fs.lock().unwrap().rest_strict = true;
+    let r = plain_send(&f, &d.join("m.bin")).unwrap();
+    assert_eq!((r.resumed, r.bytes), (1, (data.len() - partial) as u64));
+    assert_eq!(f.fs.lock().unwrap().files["/Usb0/m.bin"], data);
+}
+
+/// A server that says yes to REST and ignores it must not end up with a wrong file in place.
+#[test]
+fn ignored_rest_is_noticed_before_the_rename() {
+    let (f, d, data, _) = r11_cancelled("rest-lies");
+    f.fs.lock().unwrap().rest_lies = true;
+    let r = plain_send(&f, &d.join("m.bin")).unwrap();
+    assert_eq!((r.resumed, r.bytes), (0, data.len() as u64));
+    assert_eq!(f.fs.lock().unwrap().files["/Usb0/m.bin"], data);
+}
+
+#[test]
+fn busy_cwd_is_not_a_missing_folder() {
+    let f = fake(true, true);
+    let d = tmp("cwd-busy");
+    std::fs::write(d.join("a.bin"), b"NEW").unwrap();
+    {
+        let mut g = f.fs.lock().unwrap();
+        g.files.insert("/Usb0/a.bin".into(), b"USER-FILE".to_vec());
+        g.cwd_busy = Some("/Usb0".into());
+    }
+    let e = plain_send(&f, &d.join("a.bin")).unwrap_err();
+    assert!(e.contains("421"), "{e}");
+    let g = f.fs.lock().unwrap();
+    assert_eq!(g.files["/Usb0/a.bin"], b"USER-FILE");
+    assert!(!g.log.iter().any(|l| l.starts_with("STOR")));
+}
+
+#[test]
+fn cut_short_read_is_an_error() {
+    let f = fake(true, true);
+    {
+        let mut g = f.fs.lock().unwrap();
+        g.files.insert("/Hdd1/launch.ini".into(), vec![b'x'; 100]);
+        g.retr_cut = true;
+    }
+    let mut c = Ftp::connect(con(f.port).addr, "xboxftp", "xboxftp").unwrap();
+    let e = c.retr(&segs("/Hdd1/launch.ini"), 1 << 16, true).unwrap_err();
+    assert!(e.contains("cut short"), "{e}");
+}
+
+#[test]
+fn long_names_with_the_same_start_get_different_part_names() {
+    let (a, b) = (format!("{}1", "x".repeat(41)), format!("{}2", "x".repeat(41)));
+    assert_ne!(part_name(&a), part_name(&b));
+    assert!(part_name(&a).len() <= FATX_MAX && check_segment(&part_name(&a)).is_ok());
+}
+
+/// A sparse 4 GB file is refused before the console is even contacted.
+#[test]
+fn file_of_4_gb_is_refused_up_front() {
+    let f = fake(true, true);
+    let d = tmp("fat-max");
+    let p = d.join("game.iso");
+    std::fs::File::create(&p).unwrap().set_len(1 << 32).unwrap();
+    let e = plain_send(&f, &p).unwrap_err();
+    assert!(e.contains("game.iso") && e.contains("4 GB"), "{e}");
+    assert!(f.fs.lock().unwrap().log.is_empty());
+}
+
+#[test]
+fn browser_rename_never_replaces_and_delete_is_guarded() {
+    let f = fake(true, true);
+    {
+        let mut g = f.fs.lock().unwrap();
+        g.dirs.insert("/Hdd1/Games".into());
+        g.dirs.insert("/Hdd1/Games/Halo".into());
+        for n in ["a.bin", "b.bin"] {
+            g.files.insert(format!("/Hdd1/Games/{n}"), n.as_bytes().to_vec());
+        }
+    }
+    let c = con(f.port);
+    let e = rename_entry(&c, "/Hdd1/Games/a.bin", "/Hdd1/Games/b.bin").unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    let e = rename_entry(&c, "/Hdd1/Games/a.bin", "/Hdd1/Games/Halo").unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(f.fs.lock().unwrap().files["/Hdd1/Games/b.bin"], b"b.bin");
+    rename_entry(&c, "/Hdd1/Games/a.bin", "/Hdd1/Games/c.bin").unwrap();
+    rename_entry(&c, "/Hdd1/Games/c.bin", "/Hdd1/Games/C.bin").unwrap();
+    assert!(delete_entry(&c, "/Hdd1/launch.ini").is_err());
+    assert!(delete_entry(&c, "/Hdd1/Content").is_err());
+    delete_entry(&c, "/Hdd1/Games/C.bin").unwrap();
+    make_folder(&c, "/Hdd1/Games/New").unwrap();
+    assert!(make_folder(&c, "/Hdd1").is_err());
+    let g = f.fs.lock().unwrap();
+    assert!(!g.files.contains_key("/Hdd1/Games/C.bin") && g.dirs.contains("/Hdd1/Games/New"));
 }

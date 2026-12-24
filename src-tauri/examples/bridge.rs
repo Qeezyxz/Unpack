@@ -625,6 +625,21 @@ fn extra(
             unpack_lib::ftp_list_blocking(con, a["path"].as_str().unwrap_or("/").to_string())
                 .map(|v| json!(v))
         }
+        "ftp_mkdir" | "ftp_rename" | "ftp_delete" => {
+            let con = unpack_lib::ftp_console(
+                a["host"].as_str().unwrap_or(""),
+                a["port"].as_u64().unwrap_or(21) as u16,
+                a["user"].as_str().unwrap_or(""),
+                a["pass"].as_str().unwrap_or(""),
+            )?;
+            let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+            match cmd {
+                "ftp_mkdir" => unpack_lib::ftp::make_folder(&con, &s("path")),
+                "ftp_rename" => unpack_lib::ftp::rename_entry(&con, &s("from"), &s("to")),
+                _ => unpack_lib::ftp::delete_entry(&con, &s("path")),
+            }
+            .map(|_| json!(null))
+        }
         "ftp_dest" => {
             let args: unpack_lib::FtpSendArgs =
                 serde_json::from_value(a["args"].clone()).map_err(|e| e.to_string())?;

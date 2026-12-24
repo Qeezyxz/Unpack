@@ -929,6 +929,10 @@ pub fn ftp_send_blocking(
 ) -> Result<ftp::SendResult, String> {
     let con = ftp_console(&a.host, a.port, &a.user, &a.pass)?;
     let (dest, contents_only) = ftp_dest_for(a, src)?;
+    // A GOD game is a small header file plus a "<name>.data" folder; the header alone won't start.
+    if a.kind == "god" && src.is_file() {
+        return Err("That's only the header file of a GOD game; its data is in the .data folder next to it. Use Add folder and pick the game's TitleID folder (8 letters and digits, like 4D5307E6) instead.".into());
+    }
     let _g = ftp_lock("Send to Xbox", "upload")?;
     ftp::send(
         &con,
@@ -1717,21 +1721,7 @@ async fn ftp_mkdir(
     let con = ftp_console(&host, port, &user, &pass)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "new folder")?;
-        let segs = ftp::split_remote(&path)?;
-        if segs.len() < 2 {
-            return Err("Pick a folder inside a drive, not the drive root.".into());
-        }
-        if segs
-            .last()
-            .map(|s| s.eq_ignore_ascii_case("launch.ini"))
-            .unwrap_or(false)
-        {
-            return Err("launch.ini can't be created here.".into());
-        }
-        let mut f = ftp::Ftp::connect(con.addr, &con.user, &con.pass)?;
-        f.mkdirs(&segs, &mut std::collections::HashSet::new())?;
-        f.quit();
-        Ok(())
+        ftp::make_folder(&con, &path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1749,24 +1739,7 @@ async fn ftp_rename(
     let con = ftp_console(&host, port, &user, &pass)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "rename")?;
-        let (a, b) = (ftp::split_remote(&from)?, ftp::split_remote(&to)?);
-        if a.len() < 2 || b.len() < 2 {
-            return Err("Can't rename a drive root.".into());
-        }
-        for s in [&a, &b] {
-            if let Some(m) = ftp::protected_remote(s) {
-                return Err(m);
-            }
-        }
-        for s in [&a, &b] {
-            if s.iter().any(|x| x.eq_ignore_ascii_case("launch.ini")) {
-                return Err("launch.ini can't be renamed from here.".into());
-            }
-        }
-        let mut f = ftp::Ftp::connect(con.addr, &con.user, &con.pass)?;
-        f.rename(&a, &b)?;
-        f.quit();
-        Ok(())
+        ftp::rename_entry(&con, &from, &to)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1783,22 +1756,7 @@ async fn ftp_delete(
     let con = ftp_console(&host, port, &user, &pass)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "delete")?;
-        let segs = ftp::split_remote(&path)?;
-        if segs.len() < 2 {
-            return Err("Can't delete a drive root.".into());
-        }
-        if let Some(m) = ftp::protected_remote(&segs) {
-            return Err(m);
-        }
-        if segs.iter().any(|x| x.eq_ignore_ascii_case("launch.ini")) {
-            return Err("launch.ini can't be deleted from Unpack.".into());
-        }
-        let mut f = ftp::Ftp::connect(con.addr, &con.user, &con.pass)?;
-        if !f.dele(&segs)? {
-            return Err("The console refused to delete that file (or it wasn't there).".into());
-        }
-        f.quit();
-        Ok(())
+        ftp::delete_entry(&con, &path)
     })
     .await
     .map_err(|e| e.to_string())?
