@@ -13,6 +13,23 @@
 - I fixed **Replace files** repair (K1): repair no longer treats a truncated live `.data` as finished after an interrupted cross-volume copy unless the note recorded that half as moved in; if you edit the new `.data` after the new header is in place and the note says that half finished moving, I keep the header and your edits and only remove old aside copies that still match their fingerprints.
 - I fixed **Replace files** during a folder move (K2): at lock time I record the type folder's identity (device and inode on Unix, volume serial and file index on Windows, including directory paths under Content); if you rename or move that folder mid-job, I stop, roll back only what I can prove is mine, and explain what happened.
 - Archives and ISOs opened from Explorer (the right-click entries, or a double-click) get access to their own folder for that session, the same as when you drop them on the window. System folders, network shares and links are refused with a message.
+- I fixed ISO converting dropping files. When a disc had an empty file in a folder, the files listed after it could be left out of the GOD or XEX copy. Empty files and folders are now kept too. If a game you converted with an older version crashes or has missing content, convert it again from the ISO.
+- I fixed **Verify only** failing on real GOD folders. It looked in the wrong place for the game header. It now checks every disc of a multi-disc game and can be cancelled.
+- When you turn on deleting the ISO after a convert, I now make sure the new files are really written to the drive before the ISO is deleted.
+- I fixed creating an archive when a file can't be read. I used to save the archive without that file and say nothing. Now I name the file and keep any older archive with the same name.
+- Extracting now checks that the unpacked files fit on the drive before it starts, and 7-Zip warnings are shown instead of hidden.
+- I fixed the queue getting stuck on "saving" when a ZIP password was wrong. It asks again and carries on, and if you skip the password, the batch still finishes.
+- DLC and title updates are now copied to a temporary file, checked, and only then given their real name, so pulling the drive out can't leave half a DLC that looks installed.
+- Install DLC now finds every game the Library shows, including XBLA games, original Xbox games, `Games` folders and other profiles.
+- Copy to USB has a Cancel button, keeps running and stays visible when you close the Library, and accepts the drive, its `Content` folder, a profile folder or `Games`. Folders I can't read are reported instead of skipped.
+- I fixed **Backup save**, **Restore save** and **Screenshots** in Send to Xbox. They always failed in the installed app because the window and the program disagreed on how to pass the details. Each backup now goes into its own dated folder, so a later restore can't mix old and new copies.
+- I fixed "Are you sure?" questions that went ahead whatever you answered: deleting or renaming a file on the console, restoring a save, including FTP passwords in a settings export, and turning on internet features from an imported settings file.
+- Send to Xbox now reconnects and carries on when the connection drops, and **Resume** continues from where it stopped even after a full disconnect (it used to start over). It also refuses files of 4 GB or more before sending, won't send just the header file of a GOD game, and recognises extracted game folders you add by hand. Renaming a file on the console never replaces another one.
+- **Discover LAN** checks 16 addresses at a time, so it takes seconds instead of over a minute.
+- Downloads: big Google Drive files should no longer stop at the virus-scan page, some MediaFire pages no longer crash the download, and big files on slow connections get more than an hour.
+- Mod catalog: uninstalling a mod no longer deletes a file you already had before installing it.
+- Discord status comes back by itself after Discord restarts.
+- I fixed the windows and forms. Settings opens at the top, Escape closes only the front window (and now works in all of them), Tab stays inside it, and a redraw no longer loses your scroll position, focus or a click. Send to Xbox shows its connection fields on one line with labels again. The Library says when a search hides every game. Error messages no longer talk about browser limits, small text is easier to read, and controls have proper names for screen readers.
 - I moved inline `style=` attributes in my HTML strings into CSS classes and removed Tauri's `dangerousDisableAssetCspModification` entry for `style-src`.
 
 ## 1.7.3
