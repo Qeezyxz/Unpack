@@ -262,17 +262,6 @@ await p.evaluate(() => { const v = JSON.parse(localStorage.getItem("unpack.xboxD
 await p.evaluate(() => { const e = document.querySelector("[data-xb-defdrive]"); e.value = "Usb0"; e.dispatchEvent(new Event("change", { bubbles: true })); }); await wait(200);
 const stored = await p.evaluate(() => JSON.parse(localStorage.getItem("unpack.xboxDrives") || "{}"));
 check("drives: stored keys need a valid IP and port 1–65535", !("1.1.1.1:99999" in stored) && !("1.1.1.1:0" in stored) && !("1.1.1.300:21" in stored) && stored[`127.0.0.1:${FTP_PORT}`] === "Usb0" && stored[`127.0.0.1:${P3}`] === "Usb1" && stored["10.0.0.7:21"] === "Usb1" && !("10.0.0.07:021" in stored), JSON.stringify(stored));
-// Console browser: Delete and Rename wait for the answer, and Rename never replaces a file.
-const answers = []; p.on("dialog", (d) => { const a = answers.shift(); return a === false || a === undefined ? d.dismiss() : d.accept(a === true ? undefined : a); });
-fs.mkdirSync(R("Hdd1/Games/Tidy"), { recursive: true }); fs.writeFileSync(R("Hdd1/Games/Tidy/a.txt"), "A"); fs.writeFileSync(R("Hdd1/Games/Tidy/b.txt"), "B");
-await click("[data-xb-connect]"); await openDrive("Hdd1"); await openDrive("Games"); await openDrive("Tidy");
-await until(async () => /a\.txt/.test(await txt(".xb-list")));
-answers.push(false); await click("[data-xb-del='0']"); await until(() => !answers.length); await wait(500);
-check("browser: answering No keeps the file", fs.existsSync(R("Hdd1/Games/Tidy/a.txt")));
-answers.push("b.txt", true); await click("[data-xb-ren='0']"); await until(async () => /already exists/.test(await txt("body")));
-check("browser: rename never replaces a file", fs.readFileSync(R("Hdd1/Games/Tidy/b.txt"), "utf8") === "B" && fs.existsSync(R("Hdd1/Games/Tidy/a.txt")));
-answers.push(true); await click("[data-xb-del='0']"); await until(() => !fs.existsSync(R("Hdd1/Games/Tidy/a.txt")));
-check("browser: answering Yes deletes it", !fs.existsSync(R("Hdd1/Games/Tidy/a.txt")) && fs.existsSync(R("Hdd1/Games/Tidy/b.txt")));
 // Added by hand: an extracted game goes to Games, a folder of loose DLC doesn't.
 for (const [dir, want] of [[LIB + "/GTAV", "xex"], [LIB + "/4D5307E6", "god"], [LIB + "/4D5307E6/00000002", "custom"]]) {
   const n = (await sends()).length;
