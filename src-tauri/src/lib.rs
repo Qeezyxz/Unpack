@@ -1150,10 +1150,11 @@ async fn pick_path(
     let a = app.clone();
     let chosen: Vec<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
         let d = a.dialog().file().set_title(&title);
-        let v = if kind == "folder" {
-            d.blocking_pick_folder().map(|p| vec![p])
-        } else {
-            d.blocking_pick_files()
+        let v = match kind.as_str() {
+            "folder" => d.blocking_pick_folder().map(|p| vec![p]),
+            "folders" => d.blocking_pick_folders(),
+            "isos" => d.add_filter("Disc images", &["iso"]).blocking_pick_files(),
+            _ => d.blocking_pick_files(),
         };
         v.unwrap_or_default()
             .into_iter()

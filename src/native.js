@@ -125,8 +125,14 @@ export async function pickFolder(title = "Choose a destination folder") {
   const res = await invoke("pick_path", { kind: "folder", title });
   return res[0] || null;
 }
+export async function pickFolders(title) {
+  return await invoke("pick_path", { kind: "folders", title });
+}
 export async function pickFiles(title) {
   return await invoke("pick_path", { kind: "files", title });
+}
+export async function pickIsos(title) {
+  return await invoke("pick_path", { kind: "isos", title });
 }
 
 export async function pickSave(defaultPath, filters, title = "Save file") {

@@ -67,7 +67,7 @@
         }
         if (cmd === "pick_path") {
           // fake native picker: what the test set up, granted on the bridge like the real one does
-          const v = args.kind === "folder" ? (window.__TEST.folder ? [window.__TEST.folder] : []) : [...(window.__TEST.pick || [])];
+          const v = args.kind.startsWith("folder") ? (window.__TEST.folder ? [window.__TEST.folder] : []) : [...(window.__TEST.pick || [])];
           await fetch("/invoke/__test_grant", { method: "POST", body: JSON.stringify({ paths: v }) });
           return v;
         }
@@ -79,10 +79,6 @@
     },
     app: { getVersion: async () => window.__TEST.version },
     event: { listen: async (name, fn) => { (listeners[name] ||= []).push(fn); return () => {}; } },
-    dialog: {
-      open: async (o) => (o.directory ? window.__TEST.folder : window.__TEST.pick),
-      save: async () => window.__TEST.save,
-    },
     webview: { getCurrentWebview: () => ({ onDragDropEvent: async (fn) => { webviewDragDropCb = fn; } }) },
   };
 })();

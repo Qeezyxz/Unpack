@@ -2990,8 +2990,7 @@ function bindComposer() {
   form.querySelector("[data-cmp-close]")?.addEventListener("click", closeComposer);
   form.querySelector("[data-cmp-cancel]")?.addEventListener("click", () => N.invoke("cancel_job", { id: c.id }).catch(() => {}));
   const add = async (directory) => {
-    const res = await window.__TAURI__.dialog.open({ multiple: true, directory, title: directory ? "Add folders" : "Add files" });
-    const paths = res ? (Array.isArray(res) ? res : [res]) : [];
+    const paths = directory ? await N.pickFolders("Add folders") : await N.pickFiles("Add files");
     const infos = [];
     for (const p of paths) infos.push(await N.invoke("file_info", { path: p }));
     openComposer(infos);
@@ -3192,11 +3191,11 @@ function bindGod() {
     if (p) { localStorage.setItem(GOD_DEST_KEY, p); render(); refreshDiscs(); }
   });
   root.querySelector("[data-god-add]")?.addEventListener("click", async () => {
-    const res = await window.__TAURI__.dialog.open({ multiple: true, title: "Pick Xbox ISOs", filters: [{ name: "Disc images", extensions: ["iso"] }] });
-    const paths = res ? (Array.isArray(res) ? res : [res]) : [];
-    const infos = [];
-    for (const p of paths) infos.push(await N.invoke("file_info", { path: p }));
-    openGod(infos);
+    try {
+      const infos = [];
+      for (const p of await N.pickIsos("Pick Xbox ISOs")) infos.push(await N.invoke("file_info", { path: p }));
+      openGod(infos);
+    } catch (err) { toast(friendlyError(err)); }
   });
   root.querySelector("[data-god-offer-yes]")?.addEventListener("click", async () => {
     const paths = g.offer || [];
