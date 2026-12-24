@@ -649,7 +649,7 @@ function paintJob(job) {
   const sel = (attr) => document.querySelectorAll(`[${attr}="${CSS.escape(job.id)}"]`);
   sel("data-job-bar").forEach((el) => { el.style.width = (job.progress || 0) + "%"; });
   sel("data-job-status").forEach((el) => {
-    el.textContent = el.dataset.statusKind === "god" ? godStatusText(job) : job.error || job.status || "";
+    el.textContent = el.dataset.statusKind === "god" ? godStatusText(job) : el.dataset.statusKind === "plain" ? job.status || "" : job.error || job.status || "";
   });
 }
 
@@ -1376,7 +1376,8 @@ function renderLibrary() {
         ${L.stale ? `<span class="pill warn-text" title="Showing a fresh scan — cached index was older than an hour">Stale index</span>` : ""}
       </div>`;
   const body = L.loading ? `<div class="preview-empty"><span class="spin">◌</span> ${escapeHtml(L.scanMessage || "Looking in your library folders…")}${L.scanId ? ` <button class="btn btn-quiet btn-sm" data-lib-cancel type="button">Cancel</button>` : ""}</div>`
-    : `${libBar}${!L.games.length ? `<div class="preview-empty lib-empty">${EMPTY_LIB_ART}<div><strong>No games found yet</strong><br>Add the folder with your GOD games (or a USB drive's Content folder) in Settings → Game library folders.</div></div>`
+    : `${libBar}${!L.games.length && L.allGames.length ? `<div class="preview-empty lib-empty" data-lib-nomatch><div><strong>No games match</strong><br>${L.allGames.length} game${L.allGames.length === 1 ? " is" : "s are"} hidden by the search or filter.</div><button class="btn btn-secondary btn-sm" data-lib-clear type="button">Show all games</button></div>`
+    : !L.games.length ? `<div class="preview-empty lib-empty">${EMPTY_LIB_ART}<div><strong>No games found yet</strong><br>Add the folder with your GOD games (or a USB drive's Content folder) in Settings → Game library folders.</div></div>`
     : `<div class="lib-grid">${L.games.map((g, i) => { const c = L.copying[g.path]; return `<div class="lib-card" data-lib-path="${escapeHtml(g.path)}">
         ${gameTile(g, L.covers?.[g.path])}
         <div class="lib-info"><strong title="${escapeHtml(g.path)}">${escapeHtml(g.name)}</strong>
@@ -1387,7 +1388,7 @@ function renderLibrary() {
           <div class="actions"><button class="btn btn-quiet btn-sm" data-lib-show="${i}" type="button" title="Show this game's folder in Explorer">Show</button><button class="btn btn-secondary btn-sm" data-lib-usb="${i}" type="button" title="Copy the game with its DLC and title updates to a USB drive's Content folder" ${c && !c.done && !c.error ? "disabled" : ""}>${icon("out")} Copy to USB…</button>${N.IS_DESKTOP ? `<button class="btn btn-secondary btn-sm" data-lib-xbox="${i}" type="button" title="Send this game to your Xbox over WiFi / LAN (FTP)">${SV(16, 16, ICONS.xbox)} Send to Xbox</button>` : ""}</div>
         </div></div>`; }).join("")}</div>`}`;
   return `<div class="overlay" data-lib-overlay><div class="dialog dialog-xl" data-library role="dialog" aria-modal="true" aria-labelledby="lib-h">
-    <h3 id="lib-h">${icon("disc")} Library <span class="meta meta-h">${L.games.length ? L.games.length + " game" + (L.games.length === 1 ? "" : "s") : ""}</span></h3>
+    <h3 id="lib-h">${icon("disc")} Library <span class="meta meta-h">${L.allGames.length ? (L.games.length < L.allGames.length ? L.games.length + " of " : "") + L.allGames.length + " game" + (L.allGames.length === 1 ? "" : "s") : ""}</span></h3>
     ${body}
     <div class="actions actions-end-mt"><button class="btn btn-secondary" data-lib-refresh type="button" title="Scan the library folders again">Refresh</button><button class="btn btn-primary" data-lib-close type="button">Done</button></div>
   </div></div>`;
@@ -1430,6 +1431,7 @@ function bindLibrary() {
   root.querySelector("[data-lib-q]")?.addEventListener("input", (e) => { libraryView.q = e.target.value; N.settings.libQuery = e.target.value; libraryView.games = filterLibraryGames(libraryView.allGames); const pos = e.target.selectionStart; render(); const n = app.querySelector("[data-lib-q]"); n?.focus(); n?.setSelectionRange(pos, pos); });
   root.querySelector("[data-lib-sort]")?.addEventListener("change", (e) => { libraryView.sort = e.target.value; N.settings.libSort = e.target.value; libraryView.games = filterLibraryGames(libraryView.allGames); render(); });
   root.querySelector("[data-lib-filter]")?.addEventListener("change", (e) => { libraryView.filterKind = e.target.value; N.settings.libFilterKind = e.target.value; libraryView.games = filterLibraryGames(libraryView.allGames); render(); });
+  root.querySelector("[data-lib-clear]")?.addEventListener("click", () => { libraryView.q = N.settings.libQuery = ""; libraryView.filterKind = N.settings.libFilterKind = "all"; libraryView.games = filterLibraryGames(libraryView.allGames); render(); });
   app.querySelector("[data-lib-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
   root.querySelectorAll("[data-lib-show]").forEach((b) => b.addEventListener("click", () => { const g = libraryView.games[+b.dataset.libShow]; window.__TAURI__.opener?.revealItemInDir(g.path).catch((e) => toast(String(e))); }));
   root.querySelectorAll("[data-lib-usb]").forEach((b) => b.addEventListener("click", () => copyGameToUsb(libraryView.games[+b.dataset.libUsb])));
@@ -2450,6 +2452,7 @@ function renderModsDownload(M) {
       <button class="btn btn-quiet btn-sm" data-dl-import type="button" title="Import saved links from JSON or CSV">Import list…</button>
       ${job && !job.done && !job.error ? `<button class="btn btn-quiet btn-sm" data-dl-cancel type="button">Cancel</button>` : ""}
     </div>
+    <p class="meta" data-dl-dest>Saves to: ${d.destDir ? escapeHtml(d.destDir) : "Unpack's own download folder"}</p>
     ${job ? `<div class="qbar"><div data-job-bar="${escapeHtml(job.id)}" class="qbar-fill"></div></div><div class="${job.error ? "danger" : "meta"}" data-job-status="${escapeHtml(job.id)}">${escapeHtml(job.error || job.status || "")}</div>` : ""}
     ${d.last ? `<div class="dl-result"><strong>${escapeHtml(d.last.name)}</strong> · ${formatBytes(d.last.bytes)}<div class="meta">SHA-256: <code data-dl-sha>${escapeHtml(d.last.sha256)}</code></div>
       <div class="actions"><button class="btn btn-secondary btn-sm" data-dl-add-mod type="button">Add to Mod library</button>
@@ -2560,11 +2563,12 @@ function bindMods() {
     const hb = matchHomebrewName(M.dl.last.name);
     copyDownloadToUsbApps(M.dl.last.path, (hb && hb.name) || M.dl.name || N.baseName(M.dl.last.name).replace(/\.[^.]+$/, ""));
   });
+  for (const [attr, key] of [["name", "name"], ["game", "game"], ["notes", "notes"], ["sha-expect", "sha"]]) root.querySelector(`[data-dl-${attr}]`)?.addEventListener("input", (e) => { M.dl[key] = e.target.value; });
   root.querySelector("[data-dl-export]")?.addEventListener("click", () => exportSavedLinks(M.links || []));
   root.querySelector("[data-dl-import]")?.addEventListener("click", () => importSavedLinks(M));
   root.querySelector("[data-dl-folder]")?.addEventListener("click", async () => {
     const p = await N.pickFolder("Download into this folder");
-    if (p) { M.dl.destDir = p; toast("Downloads go to " + p); }
+    if (p) { M.dl.destDir = p; toast("Downloads go to " + p); render(); }
   });
   root.querySelector("[data-dl-cancel]")?.addEventListener("click", () => { if (M.dl.job) N.invoke("cancel_job", { id: M.dl.job.id }); });
   root.querySelector("[data-dl-add-mod]")?.addEventListener("click", () => { if (M.dl.last) addMods([M.dl.last.path]); });
@@ -2905,7 +2909,7 @@ function renderComposer() {
     .join("");
   return `<div class="overlay"><form class="dialog dialog-wide" data-composer>
     <h3>Create archive</h3>
-    <p>${c.items.length} item${c.items.length === 1 ? "" : "s"}${total ? " · " + formatBytes(total) + " of files" : ""}. Drop more files or folders onto the window to add them.</p>
+    <p>${c.items.length ? `${c.items.length} item${c.items.length === 1 ? "" : "s"}${total ? " · " + formatBytes(total) + " of files" : ""}. Drop more files or folders onto the window to add them.` : "Add the files and folders to pack, or drop them onto the window."}</p>
     <div class="cmp-list">${rows || `<div class="preview-empty">Nothing added yet.</div>`}</div>
     <div class="actions actions-my1">
       <button class="btn btn-secondary" data-cmp-add-files type="button" ${c.busy ? "disabled" : ""}>Add files</button>
@@ -3108,7 +3112,7 @@ function renderGod() {
         ${i.phase === "working" || i.phase === "queued" ? `<button class="btn btn-quiet" data-god-cancel="${escapeHtml(i.id)}" type="button">Cancel</button>` : g.busy && i.phase !== "done" ? "" : `<button class="btn btn-quiet" data-god-remove="${escapeHtml(i.id)}" type="button" aria-label="Remove">×</button>`}</div>
       <label class="god-title">Game title <input data-god-title="${escapeHtml(i.id)}" value="${escapeHtml(i.title)}" ${i.phase === "ready" || i.phase === "failed" ? "" : "disabled"} placeholder="Shown on the Xbox dashboard" maxlength="63" /></label>
       <div class="qbar"><div data-job-bar="${escapeHtml(i.id)}" class="qbar-fill"></div></div>
-      <div class="qstatus" data-job-status="${escapeHtml(i.id)}">${escapeHtml(i.status)}</div>
+      <div class="qstatus" data-job-status="${escapeHtml(i.id)}" data-status-kind="plain">${escapeHtml(i.status)}</div>
       ${i.discLine ? `<div class="meta" data-god-discs>${escapeHtml(i.discLine)}</div>` : ""}
       ${i.discWarn && i.phase !== "done" ? `<div class="warn-text" data-god-missing>⚠ ${escapeHtml(i.discWarn)}</div>` : ""}
       ${i.warning && i.phase !== "failed" ? `<div class="error-box" data-god-warning>${escapeHtml(i.warning)}</div>` : ""}
@@ -3131,9 +3135,9 @@ function renderGod() {
       <button class="btn btn-quiet" data-god-verify type="button" ${g.busy ? "disabled" : ""} title="Check an existing GOD folder without writing">Verify only…</button>
     </div>
     ${verify}
-    <p class="meta meta-mb8">Output: ${dest ? escapeHtml(dest) : "not chosen yet"}${g.items.some((i) => i.auto) ? " (auto conversions go next to each ISO)" : ""}. Needs about as much free space as each game.</p>
+    <p class="meta meta-mb8">Output: ${dest ? escapeHtml(dest) : "not chosen yet, so choose a folder to start"}${g.items.some((i) => i.auto) ? " (auto conversions go next to each ISO)" : ""}. Needs about as much free space as each game.</p>
     <div class="actions">
-      ${g.busy ? `<button class="btn btn-secondary" data-god-cancel-all type="button">Cancel all</button>` : `<button class="btn btn-primary" data-god-go type="button" ${ready && dest ? "" : "disabled"} title="Games on Demand">Convert to GOD ${ready || ""}</button><button class="btn btn-secondary" data-god-xex type="button" ${ready && dest ? "" : "disabled"} title="Extract XDVDFS to Game Name\\ with default.xex">Extract folder (XEX) ${ready || ""}</button><button class="btn btn-quiet" data-god-close type="button">Close</button>`}
+      ${g.busy ? `<button class="btn btn-secondary" data-god-cancel-all type="button">Cancel all</button>` : `<button class="btn btn-primary" data-god-go type="button" ${ready && dest ? "" : "disabled"} title="Games on Demand">Convert to GOD${ready ? ` (${ready})` : ""}</button><button class="btn btn-secondary" data-god-xex type="button" ${ready && dest ? "" : "disabled"} title="Extract XDVDFS to Game Name\\ with default.xex">Extract folder (XEX)${ready ? ` (${ready})` : ""}</button><button class="btn btn-quiet" data-god-close type="button">Close</button>`}
     </div>
   </div></div>`;
 }
@@ -3454,7 +3458,8 @@ function importSettings() {
         }
       }
       const skipped = plan.dropped.length ? ` Skipped: ${plan.dropped.join(", ")} (invalid, or folders on this PC that you pick again).` : "";
-      toast("Settings imported." + skipped + " Re-open dialogs to refresh.");
+      window.__applyTheme?.();
+      toast("Settings imported." + skipped);
       render();
     } catch (e) { toast("Could not import: " + e.message); }
   };
@@ -3529,9 +3534,9 @@ function renderSettings() {
         <label class="switch"><input type="checkbox" data-set-discord aria-label="Show Unpack on Discord" ${N.settings.discordPresence ? "checked" : ""}/><span></span></label></div>
     </div>` : ""}
     <div class="set-group"><h4>Updates &amp; backup</h4>
-      <div class="set-row"><div class="txt"><strong>Check for updates on startup</strong><small>Opt-in. Compares this build to the latest release (network).</small></div>
+      <div class="set-row"><div class="txt"><strong>Check for updates on startup</strong><small>Off by default. When on, Unpack asks GitHub for the latest release each time it starts.</small></div>
         <label class="switch"><input type="checkbox" data-set-release aria-label="Check for updates" ${N.settings.releaseCheck ? "checked" : ""}/><span></span></label></div>
-      <div class="set-row"><div class="txt"><strong>Export / import settings</strong><small>One JSON file. Console FTP passwords are optional — exporting them is warned in the dialog.</small></div>
+      <div class="set-row"><div class="txt"><strong>Export / import settings</strong><small>One JSON file. Unpack asks before it includes saved console passwords.</small></div>
         <div class="actions"><button class="btn btn-secondary btn-sm" data-set-export type="button">Export…</button><button class="btn btn-secondary btn-sm" data-set-import type="button">Import…</button></div></div>
     </div>
     <div class="actions set-done"><button class="btn btn-primary" data-settings-close type="button">Done</button></div>
@@ -4136,6 +4141,14 @@ async function runExtract(job, password) {
 
 function friendlyError(err) {
   const raw = String(err?.message || err || "Could not extract this archive.");
+  if (N.IS_DESKTOP) {
+    // Errors from the Rust side are already worded for people. The rest of this function is about
+    // browser limits that the desktop app doesn't have.
+    if (raw === "PASSWORD_REQUIRED") return "This is password-protected. Extract the archive to enter the password.";
+    if (raw === "WRONG_PASSWORD") return "That password didn't work.";
+    if (raw === "CANCELLED") return "Cancelled.";
+    return raw;
+  }
   if (/could not be found at the time an operation was processed|NotFoundError/i.test(raw)) {
     return "Windows could not create that path. It is usually too long — this pack repeats the game name inside the archive. Unpack now skips that duplicate folder and shortens the rest. Write this archive again.";
   }
@@ -4302,11 +4315,11 @@ function render() {
         !jobs.length
           ? `<section class="empty">
               <h2>Drop an archive.</h2>
-              <p>Choose a destination, then drop one archive or a whole set. Each one lands in its own folder. Nothing leaves this tab.</p>
+              <p>Choose a destination, then drop one archive or a whole set. Each one lands in its own folder. Nothing leaves this ${N.IS_DESKTOP ? "PC" : "tab"}.</p>
               <button class="drop" data-action="pick" type="button">
                 <div class="drop-inner">
                   <div class="drop-art">${DROP_ART}</div>
-                  <div><strong>Drop files here</strong><span>or click to browse · multi-select is fine · Ctrl/⌘ O</span></div>
+                  <div><strong>Drop files here</strong><span>or click to browse · multi-select is fine · ${N.IS_DESKTOP ? "Ctrl+O" : "Ctrl/⌘ O"}</span></div>
                   <div class="formats">${fileIcon("a.zip")}${fileIcon("a.rar")}${fileIcon("a.7z")}${N.IS_DESKTOP ? fileIcon("a.iso") : ""}</div>
                 </div>
               </button>
@@ -4317,7 +4330,7 @@ function render() {
       }
       ${renderHistory()}
     </main>
-    <div class="foot">Files stay on this computer. Everything runs offline${N.IS_DESKTOP ? (nativeOk ? " · 7-Zip engine" : " · built-in engine") : ""}.</div>
+    <div class="foot">Files stay on this computer. ${N.IS_DESKTOP ? "Unpack goes online only for features you use or turn on" : "Everything runs offline"}${N.IS_DESKTOP ? (nativeOk ? " · 7-Zip engine" : " · built-in engine") : ""}.</div>
     ${renderComposer()}
     ${renderGod()}
     ${renderSettings()}
