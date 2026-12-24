@@ -31,32 +31,49 @@ pub fn drop_dedupe_key(p: &Path) -> String {
     }
 }
 
-/// Holds accepted drops until the page calls `drop_listener_ready`.
+/// Holds accepted drops until the page calls `drop_listener_ready`. The flag and the queue share
+/// one lock, so a drop that lands while the page is getting ready can't be left in the queue.
 #[derive(Default)]
 pub struct DropDelivery {
-    listener_ready: Mutex<bool>,
-    queued: Mutex<Vec<Vec<String>>>,
+    state: Mutex<DropState>,
+}
+
+#[derive(Default)]
+struct DropState {
+    listener_ready: bool,
+    queued: Vec<Vec<String>>,
 }
 
 impl DropDelivery {
+    /// The page is listening: returns the drops that were waiting for it.
+    pub fn mark_ready(&self) -> Vec<Vec<String>> {
+        let mut s = self.state.lock().unwrap();
+        s.listener_ready = true;
+        std::mem::take(&mut s.queued)
+    }
+
+    /// The drop to deliver now, or `None` when it is empty or was queued for `mark_ready`.
+    pub fn accept(&self, accepted: Vec<String>) -> Option<Vec<String>> {
+        if accepted.is_empty() {
+            return None;
+        }
+        let mut s = self.state.lock().unwrap();
+        if s.listener_ready {
+            return Some(accepted);
+        }
+        s.queued.push(accepted);
+        None
+    }
+
     pub fn set_listener_ready(&self, app: &AppHandle) {
-        *self.listener_ready.lock().unwrap() = true;
-        let batches: Vec<Vec<String>> = self.queued.lock().unwrap().drain(..).collect();
-        for batch in batches {
-            if !batch.is_empty() {
-                let _ = app.emit("native-drop-accepted", batch);
-            }
+        for batch in self.mark_ready() {
+            let _ = app.emit("native-drop-accepted", batch);
         }
     }
 
     pub fn emit_accepted(&self, app: &AppHandle, accepted: Vec<String>) {
-        if accepted.is_empty() {
-            return;
-        }
-        if *self.listener_ready.lock().unwrap() {
-            let _ = app.emit("native-drop-accepted", accepted);
-        } else {
-            self.queued.lock().unwrap().push(accepted);
+        if let Some(batch) = self.accept(accepted) {
+            let _ = app.emit("native-drop-accepted", batch);
         }
     }
 }
@@ -131,6 +148,22 @@ mod tests {
         assert_eq!(outcome.accepted[0], good.to_string_lossy());
         assert!(grants.check(good.to_str().unwrap()).is_ok());
         assert!(grants.check(other.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn drops_racing_with_ready_are_delivered_once() {
+        for _ in 0..200 {
+            let d = std::sync::Arc::new(DropDelivery::default());
+            let t = {
+                let d = d.clone();
+                std::thread::spawn(move || d.accept(vec!["a".into()]).map_or(0, |_| 1))
+            };
+            let flushed = d.mark_ready().len();
+            assert_eq!(flushed + t.join().unwrap(), 1);
+        }
+        let d = DropDelivery::default();
+        assert!(d.accept(vec![]).is_none());
+        assert!(d.mark_ready().is_empty());
     }
 
     #[test]

@@ -4848,8 +4848,12 @@ window.addEventListener("keydown", (e) => {
 
 async function initDesktop() {
   if (!N.IS_DESKTOP) return;
+  // Drops can arrive before the 7-Zip check below is back: hold them, or they'd be opened with the
+  // slower in-page engines as if 7-Zip were missing.
+  let engineKnown;
+  const engineChecked = new Promise((r) => { engineKnown = r; });
   const dropReady = N.beginNativeDrop(
-    (paths) => addPaths(paths),
+    (paths) => engineChecked.then(() => addPaths(paths)),
     (on) => document.querySelector(".drop")?.classList.toggle("dragging", on)
   );
   const eventsReady = N.initNativeEvents({ onPathGrantRefused: toast });
@@ -4858,6 +4862,7 @@ async function initDesktop() {
   } catch {
     nativeOk = false;
   }
+  engineKnown();
   await eventsReady;
   await dropReady;
   await refreshLibraryGrants();

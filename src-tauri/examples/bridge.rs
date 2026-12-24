@@ -162,21 +162,14 @@ static PICKED: std::sync::LazyLock<std::sync::Mutex<unpack_lib::picked_folders::
     });
 static LAST_SCAN: std::sync::LazyLock<unpack_lib::picked_folders::LastScannedRoots> =
     std::sync::LazyLock::new(unpack_lib::picked_folders::LastScannedRoots::default);
-static DROP_LISTENER_READY: Mutex<bool> = Mutex::new(false);
-static DROP_QUEUE: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+static DROPS: std::sync::LazyLock<unpack_lib::native_drop::DropDelivery> =
+    std::sync::LazyLock::new(unpack_lib::native_drop::DropDelivery::default);
 
-fn queue_or_emit_drop(events: &Arc<Mutex<Vec<Value>>>, accepted: Vec<String>) {
-    if accepted.is_empty() {
-        return;
-    }
-    if *DROP_LISTENER_READY.lock().unwrap() {
-        events
-            .lock()
-            .unwrap()
-            .push(json!({"event":"native-drop-accepted","payload": accepted}));
-    } else {
-        DROP_QUEUE.lock().unwrap().push(accepted);
-    }
+fn push_drop(events: &Arc<Mutex<Vec<Value>>>, batch: Vec<String>) {
+    events
+        .lock()
+        .unwrap()
+        .push(json!({"event":"native-drop-accepted","payload": batch}));
 }
 // Same as the app's setup: built-in menus from UNPACK_TEST_MENUS (fixtures) or resources/menus.
 static BUILTIN: std::sync::LazyLock<unpack_lib::mods::BuiltinSet> =
@@ -468,13 +461,14 @@ fn extra(
             if let Some(msg) = outcome.refused {
                 events.lock().unwrap().push(json!({"event":"path-grant-refused","payload": msg}));
             }
-            queue_or_emit_drop(events, outcome.accepted);
+            if let Some(batch) = DROPS.accept(outcome.accepted) {
+                push_drop(events, batch);
+            }
             Ok(json!(true))
         }
         "drop_listener_ready" => {
-            *DROP_LISTENER_READY.lock().unwrap() = true;
-            for batch in DROP_QUEUE.lock().unwrap().drain(..) {
-                queue_or_emit_drop(events, batch);
+            for batch in DROPS.mark_ready() {
+                push_drop(events, batch);
             }
             Ok(json!(null))
         }
