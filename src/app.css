@@ -262,8 +262,11 @@
     .settled .sum-ring, .settled .sum-check { animation: none; stroke-dashoffset: 0; }
     .dialog:focus { outline: none; }
     [data-god] .cmp-list { max-height: min(45vh, 26rem); }
-    /* Tall windows: keep Done in reach without scrolling to the end. */
-    .dialog-xl > .actions-end-mt, .dialog-settings > .set-done { position: sticky; bottom: -1.3rem; z-index: 2; margin: 1rem -1.3rem -1.3rem; padding: .7rem 1.3rem .9rem; background: var(--card); border-top: 1px solid var(--border); }
+    /* Tall windows: the middle scrolls, the title and Done stay put. */
+    .dialog-xl, .dialog-settings { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
+    .dialog-xl > *, .dialog-settings > * { flex: none; }
+    .dialog > .dlg-body { flex: 0 1 auto; min-height: 0; overflow: auto; margin: 0 -1.3rem; padding: 2px 1.3rem 1rem; }
+    .dialog-xl > .actions-end-mt, .dialog-settings > .set-done { margin: 0 -1.3rem; padding: .7rem 1.3rem .9rem; border-top: 1px solid var(--border); }
     @media (max-width: 820px) { .brand p { display: none; } .header { padding: .6rem 1rem; } }
     .is-hidden { display: none !important; }
     .actions-end { justify-content: flex-end; }

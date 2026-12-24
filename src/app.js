@@ -1397,7 +1397,9 @@ function renderLibrary() {
         </div></div>`; }).join("")}</div>`}`;
   return `<div class="overlay" data-lib-overlay><div class="dialog dialog-xl" data-library role="dialog" aria-modal="true" aria-labelledby="lib-h">
     <h3 id="lib-h">${icon("disc")} Library <span class="meta meta-h">${L.allGames.length ? (L.games.length < L.allGames.length ? L.games.length + " of " : "") + L.allGames.length + " game" + (L.allGames.length === 1 ? "" : "s") : ""}</span></h3>
+    <div class="dlg-body">
     ${body}
+    </div>
     <div class="actions actions-end-mt"><button class="btn btn-secondary" data-lib-refresh type="button" title="Scan the library folders again">Refresh</button><button class="btn btn-primary" data-lib-close type="button">Done</button></div>
   </div></div>`;
 }
@@ -1604,6 +1606,7 @@ function renderXbox() {
     </div>`; }).join("");
   return `<div class="overlay" data-xb-overlay><div class="dialog dialog-xl" data-xbox role="dialog" aria-modal="true" aria-labelledby="xb-h">
     <h3 id="xb-h">${SV(18, 18, ICONS.xbox)} Send to Xbox <span class="meta meta-h">FTP over WiFi / LAN</span></h3>
+    <div class="dlg-body">
     <div class="xb-con">
       ${X.consoles.length ? `<label>Saved consoles<select data-xb-saved aria-label="Saved consoles"><option value="">Pick one…</option>${X.consoles.map((k, j) => `<option value="${j}">${escapeHtml(k.name)} · ${escapeHtml(k.host)}</option>`).join("")}</select></label>` : ""}
       <label>Name<input data-xb-f="name" value="${escapeHtml(c.name)}" class="inp-w8" placeholder="Name" aria-label="Console name"/></label>
@@ -1627,6 +1630,7 @@ function renderXbox() {
         <button class="btn btn-quiet btn-sm" data-xb-save-back type="button" title="Download save from console to your PC">Backup save</button>
         <button class="btn btn-quiet btn-sm" data-xb-save-restore type="button" title="Upload save to console (backs up existing files first)">Restore save</button>
         <button class="btn btn-quiet btn-sm" data-xb-shots type="button" title="Aurora screenshot gallery">Screenshots</button></div>` : ""}</section>
+    </div>
     </div>
     <div class="actions actions-end-mt"><button class="btn btn-primary" data-xb-close type="button">Done</button></div>
   </div></div>${X.shots || X.shotsBusy ? `<div class="overlay" data-xb-shots-overlay><div class="dialog dialog-lg" data-xb-shots role="dialog" aria-modal="true">
@@ -1888,12 +1892,14 @@ function renderHomebrew() {
   </article>`).join("") || `<div class="preview-empty">Nothing matches.</div>`;
   return `<div class="overlay" data-hb-overlay><div class="dialog dialog-xl mods-dialog" data-homebrew role="dialog" aria-modal="true" aria-labelledby="hb-h">
     <h3 id="hb-h">${SV(18,18,ICONS.mod)} Homebrew Tools</h3>
+    <div class="dlg-body">
     <p class="mods-note" role="note">Reference cards for PC/console utilities only — not online mod menus. Unpack never bundles these apps; each button opens the real source page in your browser. After you download a tool zip via <b>Download from link</b>, you can place it under <code>USB\\Apps\\&lt;Name&gt;</code>.</p>
     <div class="mods-bar">
       <input data-hb-q type="search" value="${escapeHtml(homebrewView.q)}" placeholder="Search tools…" aria-label="Search homebrew tools" />
       <select data-hb-cat aria-label="Category"><option value="">All categories</option>${HB_CATS.map((c) => `<option value="${escapeHtml(c)}" ${homebrewView.cat === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}</select>
     </div>
     <div class="hb-grid">${cards}</div>
+    </div>
     <div class="actions actions-end-mt"><button class="btn btn-primary" data-hb-close type="button">Done</button></div>
   </div></div>`;
 }
@@ -2019,8 +2025,9 @@ function renderMods() {
         ${modTile(it)}<strong>${escapeHtml(it.builtin?.name || it.info?.name || N.baseName(it.path))}</strong>
         <span class="meta">${g ? escapeHtml(g.name) : `<span class="warn-text">Which game?</span>`}</span>
         <span><span class="pill">${escapeHtml(TYPE_LABEL[it.info?.kind] || "?")}</span>${g?.how === "guess" ? ` <span class="pill pill-soft">${g.conf}%</span>` : ""}${it.builtin ? ` <span class="pill" data-builtin-pill>Built-in</span>` : ""}${it.copy?.done ? ` <span class="pill ok">copied</span>` : ""}</span></button>`; }).join("")}</div>`;
-  return `<div class="overlay" data-mods-overlay><div class="dialog dialog-xl mods-dialog" data-mods data-scroll="${escapeHtml(M.tab || "library")}" role="dialog" aria-modal="true" aria-labelledby="mods-h">
+  return `<div class="overlay" data-mods-overlay><div class="dialog dialog-xl mods-dialog" data-mods role="dialog" aria-modal="true" aria-labelledby="mods-h">
     <h3 id="mods-h">${SV(18, 18, ICONS.mod)} Mod Menus <span class="meta meta-h">${M.items.length ? M.items.length + " item" + (M.items.length === 1 ? "" : "s") : ""}</span></h3>
+    <div class="dlg-body" data-scroll="${escapeHtml(M.tab || "library")}">
     <p class="mods-note" role="note">For offline / modded-console use. Unpack doesn't include or link to any mods and ships no catalog. It only goes online when you click Download, or Refresh / Install for a catalog you set up — the page itself stays offline.</p>
     <div class="mods-tabs"><button class="btn btn-sm ${M.tab === "library" || !M.tab ? "btn-secondary" : "btn-quiet"}" data-mods-tab="library" type="button" aria-pressed="${M.tab === "library" || !M.tab}">Your files</button><button class="btn btn-sm ${M.tab === "download" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="download" type="button" aria-pressed="${M.tab === "download"}">Download from link</button><button class="btn btn-sm ${M.tab === "names" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="names" type="button" aria-pressed="${M.tab === "names"}">Known names${(M.names || []).length ? ` (${M.names.length})` : ""}</button><button class="btn btn-sm ${M.tab === "catalog" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="catalog" type="button" aria-pressed="${M.tab === "catalog"}">Catalog${catalogView?.updates ? ` <span class="pill" data-cat-upd-count>${catalogView.updates} update${catalogView.updates === 1 ? "" : "s"}</span>` : ""}</button></div>
     ${M.tab === "download" ? renderModsDownload(M) : ""}${M.tab === "names" ? renderModNames(M) : ""}${M.tab === "catalog" ? renderCatalog() : ""}
@@ -2031,6 +2038,7 @@ function renderMods() {
       <button class="btn btn-secondary btn-sm" data-mods-add-files type="button" title="Add .xex plugins or packages">${SV(16, 16, ICONS.plus)} Add files…</button><button class="btn btn-secondary btn-sm" data-mods-add-folder type="button" title="Add a whole mod folder">${icon("folder")} Add folder…</button>
     </div>
     <div class="mods-body${M.tab === "download" || M.tab === "names" || M.tab === "catalog" ? " is-hidden" : ""}">${grid}${M.sel >= 0 && M.items[M.sel] && !M.loading ? renderModDetails(M.items[M.sel], M.sel) : ""}</div>
+    </div>
     <div class="actions actions-end-mt"><button class="btn btn-primary" data-mods-close type="button">Done</button></div>
   </div></div>`;
 }
@@ -3484,6 +3492,7 @@ function renderSettings() {
   const seg = (v, l) => `<button type="button" data-theme-set="${v}" aria-pressed="${t === v}">${l}</button>`;
   return `<div class="overlay" data-settings-overlay><div class="dialog dialog-wide dialog-settings" data-settings role="dialog" aria-modal="true" aria-labelledby="set-h">
     <h3 id="set-h">${icon("gear")} Settings</h3>
+    <div class="dlg-body">
     <div class="set-group"><h4>Appearance</h4>
       <div class="set-row"><div class="txt"><strong>Theme</strong><small>System follows your Windows light/dark setting.</small></div>
         <div class="seg" role="group" aria-label="Theme">${seg("system", "System")}${seg("light", "Light")}${seg("dark", "Dark")}</div></div>
@@ -3546,6 +3555,7 @@ function renderSettings() {
         <label class="switch"><input type="checkbox" data-set-release aria-label="Check for updates" ${N.settings.releaseCheck ? "checked" : ""}/><span></span></label></div>
       <div class="set-row"><div class="txt"><strong>Export / import settings</strong><small>One JSON file. Unpack asks before it includes saved console passwords.</small></div>
         <div class="actions"><button class="btn btn-secondary btn-sm" data-set-export type="button">Export…</button><button class="btn btn-secondary btn-sm" data-set-import type="button">Import…</button></div></div>
+    </div>
     </div>
     <div class="actions set-done"><button class="btn btn-primary" data-settings-close type="button">Done</button></div>
   </div></div>`;
@@ -4382,7 +4392,7 @@ let pointerTimer = null;
 let renderPending = false;
 let dialogStack = []; // open windows, oldest first: { key, opener }
 let wantFocus = null; // the control to go back to when it was disabled or missing for a moment
-const SCROLLERS = ".dialog, .cmp-list, .tree, .qlist, .queue, .mod-grid, .hb-grid, .xb-list, .preview-body, .xb-shot-grid, .sc-list-scroll";
+const SCROLLERS = ".dialog, .dlg-body, .cmp-list, .tree, .qlist, .queue, .mod-grid, .hb-grid, .xb-list, .preview-body, .xb-shot-grid, .sc-list-scroll";
 const ENTRANCES = [".main", ".tips", ".summary", ".panel", ".qrow", ".mod-card"];
 
 /** A selector + position that finds the same control again after a rebuild. */

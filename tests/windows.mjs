@@ -10,8 +10,9 @@ fs.rmSync(DIR, { recursive: true, force: true });
 fs.mkdirSync(DIR, { recursive: true });
 fs.writeFileSync(DIR + "/plugin.bin", "x");
 
+// The FTP password field makes desktop Chrome offer to save it, and that bubble takes the keyboard.
 const b = await puppeteer.launch({ executablePath: "/usr/bin/google-chrome", args: ["--no-sandbox"] });
-const p = await b.newPage();
+const p = await (await b.createBrowserContext()).newPage(); // private window: no such offer
 p.on("pageerror", (e) => check("no page errors", false, e.message));
 await p.setViewport({ width: 1180, height: 820 });
 await p.evaluateOnNewDocument(fs.readFileSync(new URL("./test-shim.js", import.meta.url), "utf8"));
@@ -26,7 +27,7 @@ const key = async (k, ...mods) => { for (const m of mods) await p.keyboard.down(
 // Every window: named dialog, focus moves in, Escape closes it, focus goes back.
 for (const [action, sel] of [["create", "[data-composer]"], ["library", "[data-library]"], ["mods", "[data-mods]"], ["homebrew", "[data-homebrew]"], ["xbox", "[data-xbox]"], ["god", "[data-god]"], ["settings", "[data-settings]"]]) {
   await open(action, sel);
-  const d = await p.evaluate((s) => { const e = document.querySelector(s); return { role: e.getAttribute("role"), name: document.getElementById(e.getAttribute("aria-labelledby"))?.textContent.trim(), top: e.scrollTop, focus: e.contains(document.activeElement), page: document.querySelector(".main").inert }; }, sel);
+  const d = await p.evaluate((s) => { const e = document.querySelector(s); return { role: e.getAttribute("role"), name: document.getElementById(e.getAttribute("aria-labelledby"))?.textContent.trim(), top: (e.querySelector(".dlg-body") || e).scrollTop, focus: e.contains(document.activeElement), page: document.querySelector(".main").inert }; }, sel);
   check(`${action}: named dialog, focus inside, opens at the top, page behind is inert`, d.role === "dialog" && d.name && d.focus && d.top === 0 && d.page, JSON.stringify(d));
   await key("Escape");
   check(`${action}: Escape closes it and focus goes back to its button`, !(await has(sel)) && (await focusIn(`[data-action=${action}]`)));
@@ -49,9 +50,9 @@ await key("Escape");
 
 // A redraw keeps scroll, focus and doesn't replay the entrance.
 await open("settings", "[data-settings]");
-await p.evaluate(() => { document.querySelector("[data-settings]").scrollTop = 150; });
+await p.evaluate(() => { document.querySelector("[data-settings] .dlg-body").scrollTop = 150; });
 await p.click("[data-auto-iso=god]"); await wait(100);
-check("redraw keeps scroll and focus", await p.evaluate(() => document.querySelector("[data-settings]").scrollTop > 0 && document.activeElement?.dataset.autoIso === "god" && !!document.querySelector("[data-settings-overlay].settled")));
+check("redraw keeps scroll and focus", await p.evaluate(() => document.querySelector("[data-settings] .dlg-body").scrollTop > 0 && document.activeElement?.dataset.autoIso === "god" && !!document.querySelector("[data-settings-overlay].settled")));
 await p.click("[data-auto-iso=off]");
 await key("Escape");
 
@@ -80,7 +81,7 @@ await key("Escape");
 await p.setViewport({ width: 720, height: 520 });
 for (const [action, sel, done] of [["library", "[data-library]", "[data-lib-close]"], ["mods", "[data-mods]", "[data-mods-close]"], ["xbox", "[data-xbox]", "[data-xb-close]"], ["settings", "[data-settings]", "[data-settings-close]"]]) {
   await open(action, sel); await wait(400);
-  const r = await p.evaluate((s, d) => { const e = document.querySelector(s), x = document.querySelector(d).getBoundingClientRect(); return { side: e.scrollWidth - e.clientWidth, page: document.documentElement.scrollWidth - innerWidth, done: x.top >= 0 && x.bottom <= innerHeight }; }, sel, done);
+  const r = await p.evaluate((s, d) => { const e = document.querySelector(s), x = document.querySelector(d).getBoundingClientRect(); return { side: e.querySelector(".dlg-body").scrollWidth - e.querySelector(".dlg-body").clientWidth, page: document.documentElement.scrollWidth - innerWidth, done: x.top >= 0 && x.bottom <= innerHeight }; }, sel, done);
   check(`720x520 ${action}: fits, Done in view`, r.side <= 0 && r.page <= 0 && r.done, JSON.stringify(r));
   await key("Escape");
 }
