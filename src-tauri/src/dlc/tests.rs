@@ -145,3 +145,43 @@ fn never_writes_through_linked_dlc_folder() {
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     fs::remove_dir_all(&d).unwrap();
 }
+
+/// DLC finds every game the Library page lists: XBLA and original Xbox titles, other profiles, a
+/// `Games` folder, and a library folder that is the TitleID folder itself.
+#[test]
+fn finds_the_same_games_as_the_library() {
+    let d = tmp("places");
+    for (i, (sub, ct)) in [
+        ("Content/0000000000000000", "000D0000"),
+        ("Content/E000012345678901", "00007000"),
+        ("Games", "00005000"),
+        ("", "00004000"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let lib = d.join(format!("lib{i}"));
+        let g = lib.join(sub).join("584108FF");
+        fs::create_dir_all(g.join(ct)).unwrap();
+        assert_eq!(find_game(std::slice::from_ref(&lib), "584108FF"), Some(g.clone()), "{sub} {ct}");
+        assert_eq!(find_game(std::slice::from_ref(&g), "584108FF"), Some(g));
+        assert_eq!(crate::library::scan(&[lib]).len(), 1);
+    }
+}
+
+/// Half a package from a pulled drive (`.partial`) is replaced, never installed or counted.
+#[test]
+fn interrupted_install_is_redone() {
+    let d = tmp("half");
+    let lib = d.join("lib");
+    let g = game(&lib, "", "4D5307E6");
+    fs::create_dir_all(g.join("00000002")).unwrap();
+    fs::write(g.join("00000002/dlc1.partial"), b"half").unwrap();
+    assert_eq!(crate::library::scan(std::slice::from_ref(&lib))[0].dlc_count, 0);
+    let src = d.join("dlc1");
+    make_stfs(&src, b"LIVE", CT_DLC, 0x4D53_07E6, "Map Pack", b"one");
+    let r = install_dlc(&src, std::slice::from_ref(&lib), false, None).unwrap();
+    assert_eq!(r.status, "installed");
+    assert_eq!(fs::read_dir(g.join("00000002")).unwrap().count(), 1);
+    assert_eq!(fs::read(&r.dest).unwrap(), fs::read(&src).unwrap());
+}

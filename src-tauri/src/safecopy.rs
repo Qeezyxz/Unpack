@@ -96,49 +96,61 @@ pub fn ensure_dir_under(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     Ok(simplify(canon))
 }
 
-pub fn sha1_reader(mut r: impl Read) -> std::io::Result<([u8; 20], u64)> {
-    let mut h = Sha1::new();
-    let mut buf = vec![0u8; 1 << 16];
-    let mut n = 0u64;
-    loop {
-        let k = r.read(&mut buf)?;
-        if k == 0 {
-            break;
-        }
-        h.update(&buf[..k]);
-        n += k as u64;
-    }
-    Ok((h.finalize().into(), n))
-}
-
-/// Copy `src` to `root/rel` safely. Returns Ok(false) if an identical file is already there.
-/// Errors (without touching it) if a different file is there.
+/// `copy_file_safe_with` for callers that don't cancel inside a file.
 pub fn copy_file_safe(
     src: &Path,
     root: &Path,
     rel: &Path,
     progress: &mut dyn FnMut(u64),
 ) -> Result<bool, String> {
+    copy_file_safe_with(src, root, rel, progress, &|| false)
+}
+
+/// Do two files hold the same bytes? The length is compared first, so files of different sizes cost
+/// nothing. A read error is an error, not "different".
+pub fn same_file_content(a: &Path, b: &Path, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+    let open = |p: &Path| File::open(p).map_err(|e| format!("Cannot read {}: {e}", p.display()));
+    let (mut fa, mut fb) = (open(a)?, open(b)?);
+    let len = |f: &File, p: &Path| f.metadata().map(|m| m.len()).map_err(|e| format!("Cannot read {}: {e}", p.display()));
+    let mut left = len(&fa, a)?;
+    if left != len(&fb, b)? {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    while left > 0 {
+        if cancelled() {
+            return Err(crate::archive::ERR_CANCELLED.into());
+        }
+        let n = left.min(ba.len() as u64) as usize;
+        fa.read_exact(&mut ba[..n]).map_err(|e| format!("Cannot read {}: {e}", a.display()))?;
+        fb.read_exact(&mut bb[..n]).map_err(|e| format!("Cannot read {}: {e}", b.display()))?;
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
+/// Copy `src` to `root/rel` safely. Returns Ok(false) if an identical file is already there.
+/// Errors (without touching it) if a different file is there. The source is hashed while it is
+/// copied and the finished copy is read back and compared before it gets its real name.
+/// `cancelled` is asked several times a second; a cancelled copy leaves nothing behind.
+pub fn copy_file_safe_with(
+    src: &Path,
+    root: &Path,
+    rel: &Path,
+    progress: &mut dyn FnMut(u64),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     let name = rel.file_name().ok_or("bad file name")?.to_owned();
     let dir = ensure_dir_under(root, rel.parent().unwrap_or(Path::new("")))?;
     let dest = dir.join(&name);
-    let (src_hash, src_len) = File::open(src)
-        .and_then(sha1_reader)
-        .map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
     match fs::symlink_metadata(&dest) {
         Ok(m) if is_link(&m) => {
             return Err(format!("{} is a link; not touching it.", dest.display()))
         }
-        Ok(m)
-            if m.is_file()
-                && m.len() == src_len
-                && File::open(&dest)
-                    .and_then(sha1_reader)
-                    .map(|h| h.0 == src_hash)
-                    .unwrap_or(false) =>
-        {
-            return Ok(false)
-        }
+        Ok(m) if m.is_file() && same_file_content(src, &dest, cancelled)? => return Ok(false),
         Ok(_) => {
             return Err(format!(
                 "{} already exists with different content. Nothing was overwritten.",
@@ -167,23 +179,46 @@ pub fn copy_file_safe(
             .create_new(true)
             .open(&partial)
             .map_err(|e| format!("Cannot create {}: {e}", partial.display()))?;
-        let mut f = File::open(src).map_err(|e| e.to_string())?;
+        let mut f = File::open(src).map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+        let src_len = f.metadata().map_err(|e| e.to_string())?.len();
         let mut buf = vec![0u8; 1 << 20];
+        let mut hash = Sha1::new();
+        let mut copied = 0u64;
         loop {
+            if cancelled() {
+                return Err(crate::archive::ERR_CANCELLED.into());
+            }
             let k = f.read(&mut buf).map_err(|e| format!("Read failed: {e}"))?;
             if k == 0 {
                 break;
             }
+            hash.update(&buf[..k]);
+            copied += k as u64;
             out.write_all(&buf[..k])
                 .map_err(|e| format!("Write failed: {e}"))?;
             progress(k as u64);
         }
         out.sync_all().map_err(|e| format!("Write failed: {e}"))?;
         drop(out);
-        let (h, n) = File::open(&partial)
-            .and_then(sha1_reader)
-            .map_err(|e| e.to_string())?;
-        if h != src_hash || n != src_len {
+        if copied != src_len {
+            return Err(format!("{} changed while it was being copied.", src.display()));
+        }
+        let mut back = File::open(&partial).map_err(|e| e.to_string())?;
+        let mut check = Sha1::new();
+        let mut n = 0u64;
+        loop {
+            if cancelled() {
+                return Err(crate::archive::ERR_CANCELLED.into());
+            }
+            let k = back.read(&mut buf).map_err(|e| format!("Couldn't read the copy back: {e}"))?;
+            if k == 0 {
+                break;
+            }
+            check.update(&buf[..k]);
+            n += k as u64;
+        }
+        drop(back);
+        if check.finalize() != hash.finalize() || n != copied {
             return Err(format!(
                 "Copy check failed for {} (the copy doesn't match the original).",
                 dest.display()
@@ -537,6 +572,30 @@ mod tests {
         );
         assert!(ensure_dir_under(&usb, Path::new("../x")).is_err());
         fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn cancelled_copy_leaves_nothing_and_compare_sees_length_and_content() {
+        let d = tmp("cancel");
+        let usb = d.join("usb");
+        fs::create_dir_all(&usb).unwrap();
+        let src = d.join("big");
+        fs::write(&src, vec![3u8; 5 << 20]).unwrap();
+        // cancel while writing, then while the finished copy is read back
+        for stop_after in [2u64 << 20, 5 << 20] {
+            let done = std::cell::Cell::new(0u64);
+            let e = copy_file_safe_with(&src, &usb, Path::new("big"), &mut |k| done.set(done.get() + k), &|| done.get() >= stop_after).unwrap_err();
+            assert_eq!(e, crate::archive::ERR_CANCELLED);
+            assert_eq!(fs::read_dir(&usb).unwrap().count(), 0);
+        }
+        assert!(copy_file_safe(&src, &usb, Path::new("big"), &mut |_| {}).unwrap());
+        assert!(same_file_content(&src, &usb.join("big"), &|| false).unwrap());
+        let mut b = fs::read(&src).unwrap();
+        *b.last_mut().unwrap() = 4;
+        fs::write(d.join("other"), &b).unwrap();
+        assert!(!same_file_content(&src, &d.join("other"), &|| false).unwrap());
+        b.pop();
+        fs::write(d.join("other"), &b).unwrap();
+        assert!(!same_file_content(&src, &d.join("other"), &|| false).unwrap());
     }
     #[test]
     fn r5_partial_then_rename_and_stale_partial_cleared() {

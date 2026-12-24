@@ -4,11 +4,10 @@
 //! file with the same name is saved under a new name (`name-2`).
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use sha1::{Digest, Sha1};
 
 pub const CT_DLC: u32 = 0x0000_0002;
 pub const CT_TITLE_UPDATE: u32 = 0x000B_0000;
@@ -109,10 +108,11 @@ fn is_tid_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
 
-/// Find the game's `<TitleID>` folder in the library folders. Checks, per library root L:
-/// `L/<TID>`, `L/0000000000000000/<TID>`, `L/Content/0000000000000000/<TID>`, and one level of
-/// subfolders `L/*/<TID>` (how Unpack lays out "Game (GOD)/<TID>"). A folder counts as the
-/// game only if it holds a game (`00007000` GOD or `00004000` original Xbox) or DLC already.
+/// Find the game's `<TitleID>` folder in the library folders, in the same places the Library page
+/// lists games from. Per library root L: L itself, `L/<TID>`, `L/Games/<TID>`, every profile folder
+/// `L/<16 hex>/<TID>` and `L/Content/<16 hex>/<TID>`, and one level of subfolders `L/*/<TID>` (how
+/// Unpack lays out "Game (GOD)/<TID>"). A folder counts as the game only if it holds one (GOD, disc
+/// install, XBLA, original Xbox or an app), not just DLC.
 /// Every matching game folder across libraries (deterministic: libraries order, then path order).
 pub fn find_games(libraries: &[PathBuf], title_id: &str) -> Vec<PathBuf> {
     let mut out = vec![];
@@ -141,17 +141,12 @@ fn find_game_one(libraries: &[PathBuf], title_id: &str) -> Option<PathBuf> {
     if tid.len() != 8 || !tid.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    let has_game = |d: &Path| {
-        ["00007000", "00004000"]
-            .iter()
-            .any(|c| is_tid_dir(&d.join(c)))
-    };
     for lib in libraries {
-        let mut cands = vec![
-            lib.join(&tid),
-            lib.join("0000000000000000").join(&tid),
-            lib.join("Content").join("0000000000000000").join(&tid),
-        ];
+        let mut cands = vec![];
+        if lib.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&tid)) {
+            cands.push(lib.clone());
+        }
+        cands.extend(crate::library::profile_dirs_for_lib(lib).into_iter().map(|p| p.join(&tid)));
         if let Ok(rd) = fs::read_dir(lib) {
             let mut subs: Vec<_> = rd
                 .flatten()
@@ -161,7 +156,7 @@ fn find_game_one(libraries: &[PathBuf], title_id: &str) -> Option<PathBuf> {
             subs.sort();
             cands.extend(subs);
         }
-        if let Some(c) = cands.into_iter().find(|c| is_tid_dir(c) && has_game(c)) {
+        if let Some(c) = cands.into_iter().find(|c| is_tid_dir(c) && crate::library::has_game_packages(c)) {
             return Some(c);
         }
     }
@@ -197,22 +192,6 @@ pub fn scan_roots(drives: &[PathBuf]) -> Vec<String> {
         }
     }
     out
-}
-
-fn sha1_file(p: &Path) -> std::io::Result<([u8; 20], u64)> {
-    let mut f = File::open(p)?;
-    let mut h = Sha1::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut n = 0u64;
-    loop {
-        let k = f.read(&mut buf)?;
-        if k == 0 {
-            break;
-        }
-        n += k as u64;
-        h.update(&buf[..k]);
-    }
-    Ok((h.finalize().into(), n))
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -306,58 +285,39 @@ pub fn install_dlc(
         .ok_or("bad file name")?
         .to_string_lossy()
         .into_owned();
-    let (src_hash, src_len) = sha1_file(src).map_err(|e| format!("Cannot read DLC: {e}"))?;
+    let len = fs::metadata(src).map_err(|e| format!("Cannot read DLC: {e}"))?.len();
     let mut n = 1u32;
-    let target = loop {
-        let t = if n == 1 {
-            dir.join(&fname)
-        } else {
-            dir.join(format!("{fname}-{n}"))
-        };
-        match fs::OpenOptions::new().write(true).create_new(true).open(&t) {
-            Ok(mut out) => {
-                // We own this new file: copy, flush, verify. On any failure remove our partial file.
-                let res = (|| -> std::io::Result<bool> {
-                    let mut f = File::open(src)?;
-                    std::io::copy(&mut f, &mut out)?;
-                    out.flush()?;
-                    out.sync_all()?;
-                    drop(out);
-                    Ok(sha1_file(&t)? == (src_hash, src_len))
-                })();
-                match res {
-                    Ok(true) => break t,
-                    Ok(false) => {
-                        let _ = fs::remove_file(&t);
-                        return Err(
-                            "Copy check failed (the copy doesn't match). Nothing was installed."
-                                .into(),
-                        );
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&t);
-                        return Err(format!("Copy failed: {e}"));
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if sha1_file(&t)
-                    .map(|h| h == (src_hash, src_len))
-                    .unwrap_or(false)
-                {
-                    r.status = "identical".into();
-                    r.dest = t.display().to_string();
-                    r.message = format!("{label}: already installed (identical file), skipped.");
-                    return Ok(r);
-                }
-                n += 1;
-                if n > 999 {
-                    return Err("Too many files with this name.".into());
-                }
-            }
-            Err(e) => return Err(format!("Cannot write {}: {e}", t.display())),
+    let name = loop {
+        let name = if n == 1 { fname.clone() } else { format!("{fname}-{n}") };
+        let t = dir.join(&name);
+        let Ok(m) = fs::symlink_metadata(&t) else { break name };
+        if m.is_file() && crate::safecopy::same_file_content(src, &t, &|| false)? {
+            r.status = "identical".into();
+            r.dest = t.display().to_string();
+            r.message = format!("{label}: already installed (identical file), skipped.");
+            return Ok(r);
+        }
+        n += 1;
+        if n > 999 {
+            return Err("Too many files with this name.".into());
         }
     };
+    crate::safecopy::fat_check(&dir, std::iter::once((PathBuf::from(&fname), len)))?;
+    if let Some(free) = crate::god::free_space(&dir).filter(|f| *f < len) {
+        return Err(format!(
+            "Not enough free space for {label}: it needs {} MB, but {} MB is free.",
+            len.div_ceil(1_048_576),
+            free / 1_048_576
+        ));
+    }
+    // Written as .partial, read back, then renamed: a pulled USB stick or a crash never leaves half
+    // a package under the real name, where the console and the next install would trust it.
+    if !crate::safecopy::copy_file_safe(src, &dir, Path::new(&name), &mut |_| {})
+        .map_err(|e| format!("{label} wasn't installed: {e}"))?
+    {
+        return Err(format!("{} appeared while installing; try again.", dir.join(&name).display()));
+    }
+    let target = dir.join(&name);
     r.status = if is_tu {
         "tu_installed".into()
     } else {
