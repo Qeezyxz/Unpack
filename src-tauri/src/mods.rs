@@ -28,6 +28,9 @@ pub struct ModInfo {
     pub confident: bool,
 }
 
+/// Label of a folder with a default.xex in it; the page picks the Games folder for these.
+pub const EXTRACTED: &str = "Extracted game or app";
+
 fn be32(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 4)
         .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
@@ -198,6 +201,20 @@ fn identify_raw(path: &Path) -> Result<ModInfo, String> {
             let t = tids.into_iter().next().unwrap();
             m.game = u32::from_str_radix(&t, 16).ok().and_then(game_name);
             m.title_id = Some(t);
+        } else if tids.is_empty() {
+            // An extracted game: default.xex right inside. Homebrew has one too, so the TitleID
+            // only counts when it's a known game.
+            let xex = fs::read_dir(path).ok().and_then(|rd| {
+                rd.flatten()
+                    .find(|e| e.file_name().eq_ignore_ascii_case("default.xex"))
+                    .map(|e| e.path())
+            });
+            let is_file = |p: &PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+            if let Some(tid) = xex.filter(is_file).and_then(|p| xex_title_id(&p).ok()) {
+                m.label = EXTRACTED.into();
+                m.game = tid.and_then(game_name);
+                m.title_id = tid.filter(|_| m.game.is_some()).map(|t| format!("{t:08X}"));
+            }
         }
         return Ok(m);
     }
@@ -439,6 +456,22 @@ mod tests {
     fn tmp(n: &str) -> crate::testutil::TmpDir {
         crate::testutil::TmpDir::new(&format!("mods-{n}"))
     }
+    /// A folder with default.xex is an extracted game; its TitleID counts only for a known game.
+    #[test]
+    fn extracted_game_folder_is_recognised() {
+        let d = tmp("extracted");
+        for (n, tid, want) in [("game", 0x4D5307E6, Some("4D5307E6")), ("app", 0x0BAD0BAD, None)] {
+            let p = d.join(n);
+            fs::create_dir_all(&p).unwrap();
+            make_xex(&p.join("Default.xex"), Some(tid));
+            let m = identify(&p).unwrap();
+            assert_eq!((m.kind.as_str(), m.label.as_str()), ("folder", EXTRACTED));
+            assert_eq!(m.title_id.as_deref(), want);
+        }
+        fs::create_dir_all(d.join("plain")).unwrap();
+        assert_eq!(identify(&d.join("plain")).unwrap().label, "Folder");
+    }
+
     fn make_xex(p: &Path, tid: Option<u32>) {
         let mut b = vec![0u8; 0x400];
         b[0..4].copy_from_slice(b"XEX2");

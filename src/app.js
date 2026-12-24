@@ -1507,7 +1507,12 @@ async function xboxPick(folder) {
       const [r] = await N.invoke("mod_identify", { paths: [p] });
       const info = r?.Ok;
       if (info?.kind === "stfs" && info.title_id) { tid = info.title_id; kind = info.content_type === "00000002" ? "dlc" : info.content_type === "000B0000" ? "tu" : info.content_type === "00007000" ? "god" : "custom"; }
-      else if (info?.kind === "folder" && info.title_id) { kind = "xex"; tid = info.title_id; }
+      else if (info?.kind === "folder") {
+        // default.xex inside = extracted game (Games folder); a <TitleID> folder = GOD game with its DLC / TU.
+        tid = info.title_id || "";
+        if (info.label === "Extracted game or app") kind = "xex";
+        else if (tid && N.baseName(p).toUpperCase() === tid) kind = "god";
+      }
       else if (info?.kind === "xex") kind = "plugins";
     } catch {}
     xboxQueue({ src: p, name: N.baseName(p), kind, tid });
