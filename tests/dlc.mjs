@@ -43,11 +43,14 @@ await p.evaluateOnNewDocument(fs.readFileSync(new URL("./test-shim.js", import.m
 await p.evaluateOnNewDocument(() => { if (!sessionStorage.getItem("x")) { localStorage.clear(); localStorage.setItem("unpack.theme", "dark"); sessionStorage.setItem("x", "1"); } });
 await p.goto(`${BR}/`, { waitUntil: "load" });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// Click inside the page: the batch summary can redraw it between puppeteer finding a button and clicking.
+const click = (sel) => p.evaluate((x) => { const e = document.querySelector(x); if (!e) throw new Error("missing " + x); e.click(); }, sel);
 await wait(900);
 let fails = 0; const check = (n, ok, i = "") => { if (!ok) fails++; console.log((ok ? "PASS " : "FAIL ") + n + (i ? " — " + i : "")); };
 check("auto DLC on, move off by default", await p.evaluate(() => localStorage.getItem("unpack.autoDlc") !== "0" && localStorage.getItem("unpack.moveDlc") !== "1"));
 await p.evaluate((o) => { window.__TEST.folder = o; }, OUT);
-await p.select("[data-setting=destMode]", "folder"); await wait(300);
+await p.select("[data-setting=destMode]", "folder");
+await p.waitForFunction((o) => localStorage.getItem("unpack.destPath") === o, { timeout: 10000 }, OUT);
 await p.evaluate((x) => window.__TEST.drop(x), [W + "/dlcs.zip"]);
 await p.waitForFunction(() => [...document.querySelectorAll(".qrow.sub .qstatus")].filter((e) => /DLC/.test(e.textContent) && !/waiting|looking/.test(e.textContent)).length >= 2, { timeout: 30000 }).catch(() => {});
 await wait(500);
@@ -59,8 +62,8 @@ check("title update placed in 000B0000", r.some((t) => /Title update installed/i
 check("other game: Game not found (TitleID 0ABCDEF1)", r.some((t) => /Game not found \(TitleID 0ABCDEF1\)/.test(t)));
 check("copy, not move: extracted DLC still there", fs.existsSync(OUT + "/pack/sub/MAPPACK1"));
 // Settings: scan drives (bridge maps it to UNPACK_TEST_DRIVES) and approve the found root
-await p.click("[data-action=settings]"); await wait(300);
-await p.click("[data-lib-scan]"); await wait(500);
+await click("[data-action=settings]"); await wait(300);
+await click("[data-lib-scan]"); await wait(500);
 const bogus = W + "/not-scanned-root";
 fs.mkdirSync(bogus, { recursive: true });
 const ung = await p.evaluate((p) => window.__TAURI__.core.invoke("record_user_folder", { path: p }).then(() => "ok", (e) => String(e)), bogus);
@@ -68,11 +71,11 @@ check("record_user_folder refuses path not from last scan", /last Scan drives/i.
 const found = await p.evaluate(() => [...document.querySelectorAll("[data-root-add]")].length);
 check("scan drives lists Content folder for approval (not auto-added)", found === 1 && (await p.evaluate(() => localStorage.getItem("unpack.libraries"))) === null);
 await wait(500); if (process.env.UPDATE_SHOTS === "1") await p.screenshot({ path: new URL("../screenshots/11-settings-dlc-library.png", import.meta.url).pathname });
-await p.click("[data-root-add]"); await wait(200);
-await p.click("[data-settings-close]"); await wait(200);
+await click("[data-root-add]"); await wait(200);
+await click("[data-settings-close]"); await wait(200);
 // manual Install DLC for the other game, now that its library is known
 await p.evaluate((x) => { window.__TEST.pick = x; }, [OUT + "/pack/OTHERDLC", OUT + "/pack/OTHERDLC"]);
-await p.click("[data-action=dlc]");
+await click("[data-action=dlc]");
 await wait(2500);
 r = await rows(); console.log(r);
 check("manual DLC installed into console-layout library", fs.existsSync(LIB2 + "/Content/0000000000000000/0ABCDEF1/00000002/OTHERDLC"));
@@ -92,7 +95,7 @@ await wait(700); await p.screenshot({ path: SHOTS + "10-library.png" });
 const USB = W + "/stick"; fs.mkdirSync(USB);
 await p.evaluate((x) => { window.__TEST.folder = x; }, USB);
 const idx = await p.evaluate(() => [...document.querySelectorAll(".lib-card")].findIndex((c) => /4D5307E6/.test(c.textContent)));
-await p.click(`[data-lib-usb="${idx}"]`);
+await click(`[data-lib-usb="${idx}"]`);
 await wait(1500);
 const ud = USB + "/Content/0000000000000000/4D5307E6";
 check("copy to USB: game + DLC + TU copied", fs.existsSync(ud + "/00007000") && fs.readdirSync(ud + "/00000002").length === 2 && fs.existsSync(ud + "/000B0000/TU_HALO"));
