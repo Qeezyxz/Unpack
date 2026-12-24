@@ -17,7 +17,7 @@ Every Tauri `invoke` that reads or writes user filesystem paths must go through 
 | `iso_to_god` | `path`, `dest` | `check` both | e2e GOD |
 | `iso_to_xex` | `path`, `dest` | `check` both | e2e |
 | `god_verify_only` | `path` | `grants.check` | `ipc-gates.mjs` |
-| `preflight_local` | `dest`, `paths[]` | `check` all | `ipc-gates.mjs` |
+| `preflight_local` | `dest`, `paths[]` | `check` on paths; `dest` check or beside-parent rule | `ipc-gates.mjs`, `picker-grant.mjs` |
 | `list_archives_in_folder` | `path` | `grants.check` | `drop-grant.mjs` |
 | `dlc_install` | `path`, `libraries[]`, `game_path` | `check` / filter | `dlc.mjs` |
 | `dlc_match_games` | `libraries[]` | filter `check` | `ipc-gates.mjs` |

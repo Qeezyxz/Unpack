@@ -69,12 +69,13 @@ fn main() {
                             .map(|b| json!(b)),
                     },
                     "cancel_job" => Ok(json!(jobs.cancel(&s("id")))),
-                    "extract_archive" => match (
-                        GRANTS.check(a["path"].as_str().unwrap_or("")),
-                        GRANTS.check(a["dest"].as_str().unwrap_or("")),
-                    ) {
-                        (Err(e), _) | (_, Err(e)) => Err(e),
-                        (Ok(ap), Ok(dp)) => {
+                    "extract_archive" => match GRANTS.check(&s("path")).and_then(|ap| {
+                        GRANTS
+                            .check_dest_beside(&s("dest"), std::slice::from_ref(&ap))
+                            .map(|dp| (ap, dp))
+                    }) {
+                        Err(e) => Err(e),
+                        Ok((ap, dp)) => {
                         let id = s("id");
                         jobs.register(&id);
                         let opts = ExtractOptions {
@@ -831,7 +832,6 @@ fn extra(
         ))
         .unwrap()),
         "preflight_local" => {
-            let dest = GRANTS.check(a["dest"].as_str().unwrap_or(""))?;
             let paths: Vec<PathBuf> = a["paths"]
                 .as_array()
                 .map(|v| {
@@ -842,6 +842,7 @@ fn extra(
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let dest = GRANTS.check_dest_beside(a["dest"].as_str().unwrap_or(""), &paths)?;
             let need = unpack_lib::preflight::estimate_local_need(&paths);
             Ok(
                 serde_json::to_value(unpack_lib::preflight::check_local_dest(

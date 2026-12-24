@@ -472,6 +472,24 @@ impl Grants {
             ))
         }
     }
+    /// Destination of an extraction: a granted folder, or ("Extract beside") the folder that holds
+    /// one of `sources`, which must already be checked paths. Picking a single file in the dialog
+    /// grants that file only, not its folder.
+    pub fn check_dest_beside(&self, dest: &str, sources: &[PathBuf]) -> Result<PathBuf, String> {
+        self.check(dest).or_else(|e| {
+            let Ok(d) = fs::canonicalize(dest).map(simplify) else {
+                return Err(e);
+            };
+            let beside = sources.iter().filter_map(|s| s.parent()).any(|p| {
+                fs::canonicalize(p).map(simplify).is_ok_and(|p| p == d)
+            });
+            if beside {
+                Ok(d)
+            } else {
+                Err(e)
+            }
+        })
+    }
     /// Like check, but also accepts a path that does not exist yet whose parent *is* granted
     /// (e.g. create_archive outFile, download destination file).
     pub fn check_or_parent(&self, p: &str) -> Result<PathBuf, String> {
@@ -538,6 +556,26 @@ pub fn write_export_text(grants: &Grants, path: &str, text: &str) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn beside_dest_needs_a_source_in_that_folder() {
+        let d = tmp("beside");
+        let (here, other) = (d.join("here"), d.join("other"));
+        fs::create_dir_all(&here).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let arch = here.join("a.7z");
+        fs::write(&arch, b"x").unwrap();
+        let g = Grants::default();
+        g.grant(&arch);
+        assert!(g.check(here.to_str().unwrap()).is_err());
+        let src = [g.check(arch.to_str().unwrap()).unwrap()];
+        assert_eq!(
+            g.check_dest_beside(here.to_str().unwrap(), &src).unwrap(),
+            fs::canonicalize(&here).unwrap()
+        );
+        assert!(g.check_dest_beside(other.to_str().unwrap(), &src).is_err());
+        assert!(g.check_dest_beside(d.to_str().unwrap(), &src).is_err());
+        assert!(g.check_dest_beside(here.to_str().unwrap(), &[]).is_err());
+    }
     #[test]
     fn simplify_strips_extended_unc_prefix() {
         let p = PathBuf::from(r"\\?\UNC\server\share\games");

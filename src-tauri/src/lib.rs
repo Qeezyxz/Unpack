@@ -235,21 +235,7 @@ async fn extract_archive(
 ) -> Result<archive::ExtractResult, String> {
     let archive_path = grants.check(&path)?;
     // Dest must be a picked folder, or (Extract beside) the archive's own parent.
-    let dest_path = match grants.check(&dest) {
-        Ok(d) => d,
-        Err(e) => {
-            let parent = archive_path.parent().ok_or_else(|| e.clone())?;
-            let (Ok(d), Ok(p)) = (std::fs::canonicalize(&dest), std::fs::canonicalize(parent))
-            else {
-                return Err(e);
-            };
-            let d = safecopy::simplify(d);
-            if d != safecopy::simplify(p) {
-                return Err(e);
-            }
-            d
-        }
-    };
+    let dest_path = grants.check_dest_beside(&dest, std::slice::from_ref(&archive_path))?;
     let exe = seven_zip()?;
     let fat_dest = dest_path.clone();
     let (fat_exe, fat_arch, fat_pw) = (exe.clone(), archive_path.clone(), password.clone());
@@ -1539,12 +1525,12 @@ fn preflight_local(
     list_cap: Option<u64>,
     auto_iso: Option<String>,
 ) -> Result<preflight::PreflightReport, String> {
-    let dest = grants.check(&dest)?;
     let cap = list_cap.unwrap_or(64 << 20);
     let pbs: Vec<PathBuf> = paths
         .iter()
         .map(|p| grants.check(p))
         .collect::<Result<Vec<_>, _>>()?;
+    let dest = grants.check_dest_beside(&dest, &pbs)?;
     let need = preflight::estimate_local_need(&pbs).min(cap);
     let fat_blocks = preflight::fat_blocks(
         &dest,
