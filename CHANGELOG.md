@@ -30,6 +30,10 @@
 - Mod catalog: uninstalling a mod no longer deletes a file you already had before installing it.
 - Discord status comes back by itself after Discord restarts.
 - I fixed the windows and forms. Settings opens at the top, Escape closes only the front window (and now works in all of them), Tab stays inside it, and a redraw no longer loses your scroll position, focus or a click. Send to Xbox shows its connection fields on one line with labels again. The Library says when a search hides every game. Error messages no longer talk about browser limits, small text is easier to read, and controls have proper names for screen readers.
+- I fixed **Add files** and **Add folder** in Create archive, and **Add ISOs** in the ISO window. They refused everything you picked.
+- Archives picked with the file dialog get the free-space and FAT32 check again when you extract next to the archive.
+- When you pick one disc of a multi-disc game, the other discs found next to it can be added again. Unpack gets access to just those ISO files, for that session.
+- Files dropped on the window while Unpack is still starting are no longer lost or opened with the slower built-in engine.
 - I moved inline `style=` attributes in my HTML strings into CSS classes and removed Tauri's `dangerousDisableAssetCspModification` entry for `style-src`.
 
 ## 1.7.3
