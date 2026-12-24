@@ -86,5 +86,7 @@ jobs:
             node tests/$t.mjs
             echo "::endgroup::"
           done
+      - name: Window behaviour (focus, Escape, stacking, layout)
+        run: node tests/windows.mjs
       - name: Settings import checks
         run: node tests/importcheck.test.mjs
