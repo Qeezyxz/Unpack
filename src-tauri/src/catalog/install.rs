@@ -18,6 +18,10 @@ pub struct JFile {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+    /// The same file was already there before the install (the user's own copy), so uninstalling
+    /// leaves it alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -446,7 +450,9 @@ fn fetch_one(
 ) -> Result<PathBuf, String> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut errors = vec![];
-    for u in std::iter::once(&f.url).chain(f.mirrors.iter()) {
+    for (m, u) in std::iter::once(&f.url).chain(f.mirrors.iter()).enumerate() {
+        // One folder per URL: a retry of the same URL finds its .partial there and resumes.
+        let d = dir.join(format!("u{m}"));
         let host = url::Url::parse(u)
             .ok()
             .and_then(|x| x.host_str().map(String::from))
@@ -455,7 +461,6 @@ fn fetch_one(
             if stop.load(Relaxed) {
                 return Err(crate::archive::ERR_CANCELLED.into());
             }
-            let d = dir.join(format!("try{attempt}-{}", errors.len()));
             let opts = crate::download::DownloadOpts {
                 max_bytes: f.size,
                 expected_sha256: Some(f.sha256.clone()),
@@ -482,10 +487,10 @@ fn fetch_one(
                 }
                 Err(e) if e == crate::archive::ERR_CANCELLED => return Err(e),
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&d);
                     let permanent = is_permanent(&e);
                     errors.push(format!("{host}: {e}"));
                     if permanent {
+                        let _ = std::fs::remove_dir_all(&d);
                         break;
                     }
                     if let Some(w) = tuning.backoff.get(attempt) {
@@ -1194,22 +1199,34 @@ pub fn install(
         installed_at: now(),
         ..Default::default()
     };
+    let mut j = ctx.store.journal()?;
+    // What's in each destination folder now, to tell the user's own files from the installed ones.
+    let mut listed: std::collections::HashMap<Vec<String>, Vec<String>> = Default::default();
     for s in &staged {
         for (rel, size, sha) in &s.files {
+            let full: Vec<String> = s.dest.iter().chain(rel).cloned().collect();
+            let path = full.join("/");
+            let (name, parent) = full.split_last().ok_or("empty path")?;
+            if !listed.contains_key(parent) {
+                let names = t.list(parent)?.unwrap_or_default();
+                listed.insert(parent.to_vec(), names.into_iter().map(|e| e.0).collect());
+            }
+            let there = listed[parent].iter().any(|n| n.eq_ignore_ascii_case(name));
+            // Another installed mod may have put it there; then it is as much Unpack's as that one's.
+            let theirs = j
+                .installs
+                .iter()
+                .filter(|i| i.target == rec.target)
+                .flat_map(|i| &i.files)
+                .find(|f| f.path.eq_ignore_ascii_case(&path));
             rec.files.push(JFile {
-                path: s
-                    .dest
-                    .iter()
-                    .chain(rel)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("/"),
+                existing: there && theirs.is_none_or(|f| f.existing),
+                path,
                 size: *size,
                 sha256: sha.clone(),
             });
         }
     }
-    let mut j = ctx.store.journal()?;
     j.put(rec.clone());
     ctx.store.save_journal(&j)?;
     let n = staged.len().max(1) as u32;
@@ -1365,6 +1382,10 @@ pub fn uninstall(
     for f in &rec.files {
         if let Some(by) = user_of(&f.path) {
             r.kept.push(format!("{} (used by {by})", f.path));
+            continue;
+        }
+        if f.existing {
+            r.kept.push(format!("{} (it was there before the install)", f.path));
             continue;
         }
         let segs: Vec<String> = f.path.split('/').map(String::from).collect();
