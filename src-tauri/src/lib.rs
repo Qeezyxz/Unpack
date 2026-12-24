@@ -75,10 +75,48 @@ pub fn parse_args(args: &[String], cwd: &std::path::Path) -> Option<LaunchReques
 #[derive(Default)]
 struct PendingLaunch(Mutex<Vec<LaunchRequest>>);
 
+/// Files opened from Explorer (right-click, double-click, "Open with") were chosen by the user
+/// outside the page, exactly like a native drop, so they get the same session grant and the same
+/// refusals. Returns only the paths the page may open, plus the first refusal message. The paths
+/// must come from argv (`parse_args`), never from the page.
+pub fn grant_launches(
+    requests: Vec<LaunchRequest>,
+    grants: &safecopy::Grants,
+) -> (Vec<LaunchRequest>, Option<String>) {
+    let mut accepted = Vec::new();
+    let mut refused = None;
+    for req in requests {
+        let paths: Vec<&Path> = req.paths.iter().map(Path::new).collect();
+        let outcome = native_drop::process_native_drop(&paths, grants);
+        if outcome.accepted.is_empty() {
+            // Links are skipped without a reason; still say something.
+            refused = refused.or(outcome.refused).or_else(|| {
+                Some("Unpack can't open shortcuts or links to files. Open the real file.".into())
+            });
+            continue;
+        }
+        refused = refused.or(outcome.refused);
+        accepted.push(LaunchRequest {
+            action: req.action,
+            paths: outcome.accepted,
+        });
+    }
+    (accepted, refused)
+}
+
 /// The page calls this once it's ready; returns requests that arrived before that.
 #[tauri::command]
-fn take_launch_requests(pending: State<'_, PendingLaunch>) -> Vec<LaunchRequest> {
-    std::mem::take(&mut *pending.0.lock().unwrap())
+fn take_launch_requests(
+    app: AppHandle,
+    pending: State<'_, PendingLaunch>,
+    grants: State<'_, safecopy::Grants>,
+) -> Vec<LaunchRequest> {
+    let requests = std::mem::take(&mut *pending.0.lock().unwrap());
+    let (accepted, refused) = grant_launches(requests, &grants);
+    if let Some(msg) = refused {
+        let _ = app.emit("path-grant-refused", msg);
+    }
+    accepted
 }
 
 #[derive(Clone, Serialize)]
@@ -2106,6 +2144,52 @@ fn discord_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn launch_paths_get_a_session_grant_for_their_folder_only() {
+        let t = crate::testutil::TmpDir::new("launch-grant");
+        let (picked, other) = (t.path().join("picked"), t.path().join("other"));
+        std::fs::create_dir_all(&picked).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let f = picked.join("game.zip");
+        std::fs::write(&f, b"zip").unwrap();
+        let g = safecopy::Grants::default();
+        assert!(g.check(f.to_str().unwrap()).is_err());
+        let req = parse_args(
+            &["--extract-here".into(), f.display().to_string()],
+            t.path(),
+        )
+        .unwrap();
+        let (ok, refused) = grant_launches(vec![req.clone()], &g);
+        assert_eq!(ok, vec![req]);
+        assert!(refused.is_none());
+        assert!(g.check(f.to_str().unwrap()).is_ok());
+        assert!(g.check(picked.to_str().unwrap()).is_ok());
+        assert!(g.check(other.to_str().unwrap()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_refuses_system_folders_and_links() {
+        let t = crate::testutil::TmpDir::new("launch-refuse");
+        let real = t.path().join("real.zip");
+        let link = t.path().join("link.zip");
+        std::fs::write(&real, b"zip").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for p in ["/etc/hosts".to_string(), link.display().to_string()] {
+            let g = safecopy::Grants::default();
+            let (ok, refused) = grant_launches(
+                vec![LaunchRequest {
+                    action: "open".into(),
+                    paths: vec![p.clone()],
+                }],
+                &g,
+            );
+            assert!(ok.is_empty(), "{p}");
+            assert!(refused.is_some(), "{p}");
+            assert!(g.check(&p).is_err(), "{p}");
+        }
+    }
 
     #[test]
     fn archive_list_and_read_require_grants() {

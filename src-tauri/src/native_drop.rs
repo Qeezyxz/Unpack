@@ -61,7 +61,8 @@ impl DropDelivery {
     }
 }
 
-/// Called only from the native drag-drop handler (or the test bridge simulator).
+/// Called only for paths the user chose outside the page: the native drag-drop handler,
+/// Explorer launches (`grant_launches`) or the test bridge simulator.
 pub fn process_native_drop(paths: &[&Path], grants: &Grants) -> NativeDropOutcome {
     let mut accepted = Vec::new();
     let mut refused = None;

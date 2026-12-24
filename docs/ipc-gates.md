@@ -1,6 +1,6 @@
 # IPC path grants
 
-Every Tauri `invoke` that reads or writes user filesystem paths must go through `safecopy::Grants`. The page cannot widen grants except via native pickers, native drag-and-drop (`native-drop-accepted`), extraction outputs, and other Rust-only grant paths.
+Every Tauri `invoke` that reads or writes user filesystem paths must go through `safecopy::Grants`. The page cannot widen grants except via native pickers, native drag-and-drop (`native-drop-accepted`), files opened from Explorer (`grant_launches`), extraction outputs, and other Rust-only grant paths.
 
 | Command | Path-like args | Gate | Test |
 |---------|----------------|------|------|
@@ -35,8 +35,9 @@ Every Tauri `invoke` that reads or writes user filesystem paths must go through 
 | `ftp_send` | `src` | `check` | `xbox.mjs` |
 | `paths_are_granted` | `paths[]` | read-only probe | internal |
 | `native-drop` | (native only) | `process_native_drop` → `native-drop-accepted` | `drop-grant.mjs` |
+| `take_launch_requests` | (returns argv paths) | `grant_launches` (same rules as a native drop) | `launch-grant.mjs`, Rust `launch_paths_get_a_session_grant_for_their_folder_only` |
 | `drop_listener_ready` | — | flushes queued drops | `drop-grant.mjs` |
 
-No path args: `native_info`, `cancel_job`, `take_launch_requests`, `game_search`, `builtin_menus`, `migration_notices`, `error_help`, `discord_*`, `lan_discover`, `check_release`, `notify_done`, `set_taskbar_progress`, FTP remote paths, `saves_recover`, `screenshots_list`, token-based `god_extracted` / `xex_extracted`, `catalog` (URL), etc.
+No path args: `native_info`, `cancel_job`, `game_search`, `builtin_menus`, `migration_notices`, `error_help`, `discord_*`, `lan_discover`, `check_release`, `notify_done`, `set_taskbar_progress`, FTP remote paths, `saves_recover`, `screenshots_list`, token-based `god_extracted` / `xex_extracted`, `catalog` (URL), etc.
 
 Bridge (`examples/bridge.rs`) mirrors the same gates for CI; `__test_grant` and `__test_simulate_native_drop` are loopback-only.

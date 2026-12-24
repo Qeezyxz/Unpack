@@ -142,7 +142,7 @@ fn main() {
 }
 
 static DISCORD: Mutex<Vec<Value>> = Mutex::new(Vec::new());
-static LAUNCH: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static LAUNCH: Mutex<Vec<unpack_lib::LaunchRequest>> = Mutex::new(Vec::new());
 // Same path-grant gate as the app (Overseer R5 L2). The page's pickers are faked by the test shim,
 // which calls __test_grant with what it "picked".
 static GRANTS: std::sync::LazyLock<unpack_lib::safecopy::Grants> =
@@ -192,7 +192,17 @@ fn extra(
     events: &Arc<Mutex<Vec<Value>>>,
 ) -> Result<Value, String> {
     match cmd {
-        "take_launch_requests" => Ok(Value::Array(std::mem::take(&mut *LAUNCH.lock().unwrap()))),
+        "take_launch_requests" => {
+            let requests = std::mem::take(&mut *LAUNCH.lock().unwrap());
+            let (accepted, refused) = unpack_lib::grant_launches(requests, &GRANTS);
+            if let Some(msg) = refused {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(json!({"event":"path-grant-refused","payload": msg}));
+            }
+            Ok(serde_json::to_value(accepted).unwrap())
+        }
         // test hook: simulate a second launch forwarding its arguments
         "__push_launch" => {
             let args: Vec<String> = a["args"]
@@ -202,10 +212,7 @@ fn extra(
                 .map(|v| v.as_str().unwrap().to_string())
                 .collect();
             if let Some(r) = unpack_lib::parse_args(&args, std::path::Path::new("/")) {
-                LAUNCH
-                    .lock()
-                    .unwrap()
-                    .push(json!({"action": r.action, "paths": r.paths}));
+                LAUNCH.lock().unwrap().push(r);
                 events
                     .lock()
                     .unwrap()
