@@ -12,6 +12,9 @@ use super::*;
 /// Refuse pathological nesting / cycles (crafted ISOs) instead of overflowing the stack.
 const MAX_DIR_DEPTH: u32 = 64;
 
+/// Bytes of a directory entry before its name.
+const MIN_ENTRY_SIZE: u64 = 14;
+
 pub struct DirectoryTable {
     pub sector: u32,
     pub size: u32,
@@ -81,7 +84,14 @@ impl DirectoryTable {
                 ((sector + sector_index) as u64) * volume.sector_size + volume.root_offset;
             reader.seek(SeekFrom::Start(sector_position))?;
 
-            while let Some(entry) = DirectoryEntry::read(reader, volume, depth, visited)? {
+            // Entries never cross a sector boundary. Stop at the end of this one: when its last
+            // entry fills it exactly there is no end marker, and reading on would list the next
+            // sector's entries twice.
+            let sector_end = sector_position + SECTOR_SIZE;
+            while reader.stream_position()? + MIN_ENTRY_SIZE <= sector_end {
+                let Some(entry) = DirectoryEntry::read(reader, volume, depth, visited)? else {
+                    break;
+                };
                 entries.push(entry);
             }
         }
@@ -117,14 +127,15 @@ impl DirectoryEntry {
         let sector = reader.read_u32::<LE>()?;
         let size = reader.read_u32::<LE>()?;
 
-        // This entry is empty
-        if size == 0 {
-            return Ok(None);
-        }
-
         let attributes = DirectoryEntryAttributes::from_bits_truncate(reader.read_u8()?);
 
         let name_length = reader.read_u8()?;
+
+        // Zero padding after the last entry. A size of 0 alone is not the end: a disc can hold
+        // empty files, and stopping there would lose every entry after it.
+        if size == 0 && name_length == 0 {
+            return Ok(None);
+        }
 
         let mut name = vec![0_u8; name_length as usize];
         reader.read_exact(&mut name)?;
@@ -134,7 +145,13 @@ impl DirectoryEntry {
         reader.seek(SeekFrom::Current(alignment_mismatch))?;
 
         let is_directory = attributes.contains(DirectoryEntryAttributes::DIRECTORY);
-        let subdirectory = if is_directory {
+        let subdirectory = if is_directory && size == 0 {
+            Some(DirectoryTable {
+                sector,
+                size,
+                entries: Vec::new(),
+            })
+        } else if is_directory {
             let reader_position = reader.stream_position()?;
             let subdir = DirectoryTable::read(reader, volume, sector, size, depth + 1, visited)?;
             reader.seek(SeekFrom::Start(reader_position))?;

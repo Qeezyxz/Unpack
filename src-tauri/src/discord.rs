@@ -81,6 +81,12 @@ fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// How often the worker wakes up when nothing happens; every third time it refreshes the activity.
+#[cfg(not(test))]
+const TICK: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const TICK: Duration = Duration::from_millis(200);
+
 fn worker(rx: Receiver<Cmd>) {
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -93,8 +99,9 @@ fn worker(rx: Receiver<Cmd>) {
         state: "Idle".into(),
     };
 
+    let mut idle = 0u32;
     loop {
-        match rx.recv_timeout(Duration::from_secs(20)) {
+        match rx.recv_timeout(TICK) {
             Ok(Cmd::Shutdown) => {
                 if let Some(mut c) = client.take() {
                     let _ = c.clear_activity();
@@ -127,8 +134,16 @@ fn worker(rx: Receiver<Cmd>) {
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                idle += 1;
                 if enabled && client.is_none() {
                     client = connect_and_push(&last, started);
+                } else if let Some(c) = client.as_mut().filter(|_| idle % 3 == 0) {
+                    // Discord may have been restarted: without this the status stayed gone until
+                    // the next change in Unpack.
+                    if push_activity(c, &last, started).is_err() {
+                        let _ = c.close();
+                        client = connect_and_push(&last, started);
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -237,6 +252,13 @@ mod tests {
         assert_eq!(act["cmd"], "SET_ACTIVITY", "{act}");
         assert_eq!(act["args"]["activity"]["details"], "Settings", "{act}");
         assert_eq!(act["args"]["activity"]["state"], "Idle", "{act}");
+        // Discord restarts while Unpack sits idle: the status comes back by itself.
+        drop(s);
+        let t0 = std::time::Instant::now();
+        while l.accept().is_err() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never reconnected");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         drop(p);
     }
 }

@@ -54,12 +54,13 @@ const errors = [];
 p.on("pageerror", (e) => errors.push(e.message));
 
 const prompts = [];
+const refuse = []; // true: answer Cancel to the next confirm
 p.on("dialog", async (d) => {
   const m = d.message();
   if (d.type() === "prompt") {
     const ans = prompts.shift() ?? "";
     await d.accept(ans);
-  } else if (d.type() === "confirm") await d.accept();
+  } else if (d.type() === "confirm") await (refuse.shift() ? d.dismiss() : d.accept());
   else await d.dismiss();
 });
 
@@ -100,8 +101,9 @@ await until(async () => await p.evaluate(() => !!document.querySelector("[data-x
 prompts.push("0000000000000000", "4D5307E6");
 await p.evaluate(() => { window.__TEST.folder = window.__SAVES.backup; });
 await click("[data-xb-save-back]");
-await until(() => fs.existsSync(LOCAL + "/backup/profile.sav"));
-check("save backup downloads file", fs.readFileSync(LOCAL + "/backup/profile.sav", "utf8") === "OLD-CONSOLE-SAVE");
+const backups = () => fs.readdirSync(LOCAL + "/backup").filter((n) => /^4D5307E6 save \d{8}-\d{6}Z$/.test(n));
+await until(() => backups().length === 1);
+check("save backup downloads file into its own folder", backups().length === 1 && fs.readFileSync(`${LOCAL}/backup/${backups()[0]}/profile.sav`, "utf8") === "OLD-CONSOLE-SAVE", fs.readdirSync(LOCAL + "/backup").join());
 
 // Restore save (backs up old on console, uploads new)
 prompts.push("0000000000000000", "4D5307E6");
@@ -129,6 +131,33 @@ await until(() => fs.existsSync(LOCAL + "/shots/demo-2.png"));
 await until(async () => await p.evaluate(() => !!document.querySelector("[data-xb-shot-grid] img")));
 const thumb = await p.evaluate(() => document.querySelector("[data-xb-shot-grid] img")?.getAttribute("src") || "");
 check("thumbnail uses the real saved file (demo-2.png)", thumb === "data:image/png;base64," + png.toString("base64"), thumb.slice(0, 80));
+
+// Console browser: Delete and Rename wait for the answer, and Rename never replaces a file.
+const TIDY = ROOT + "/Hdd1/Games/Tidy";
+fs.mkdirSync(TIDY, { recursive: true });
+fs.writeFileSync(TIDY + "/a.txt", "A");
+fs.writeFileSync(TIDY + "/b.txt", "B");
+const text = (sel) => p.evaluate((s) => document.querySelector(s)?.textContent || "", sel);
+if (await p.$("[data-xb-shots-close]")) await click("[data-xb-shots-close]");
+await click("[data-xb-connect]");
+for (const name of ["Hdd1", "Games", "Tidy"]) {
+  // Find and click in one step: a reload can redraw the list between two calls.
+  const open = () => p.evaluate((n) => { const e = [...document.querySelectorAll("[data-xb-open]")].find((x) => x.textContent.trim() === n); e?.click(); return !!e; }, name);
+  check("console folder " + name + " opens", await until(open));
+}
+await until(async () => /a\.txt/.test(await text(".xb-list")));
+refuse.push(true);
+await click("[data-xb-del='0']");
+await until(() => !refuse.length);
+await wait(500);
+check("delete: answering Cancel keeps the file", fs.existsSync(TIDY + "/a.txt"));
+prompts.push("b.txt");
+await click("[data-xb-ren='0']");
+await until(async () => /already exists/.test(await text("body")));
+check("rename never replaces a file", fs.readFileSync(TIDY + "/b.txt", "utf8") === "B" && fs.existsSync(TIDY + "/a.txt"));
+await click("[data-xb-del='0']");
+await until(() => !fs.existsSync(TIDY + "/a.txt"));
+check("delete: answering OK deletes it", !fs.existsSync(TIDY + "/a.txt") && fs.existsSync(TIDY + "/b.txt"));
 
 check("no page errors", !errors.length, errors.join("; "));
 } finally {

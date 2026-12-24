@@ -57,6 +57,8 @@ pub fn estimate_local_need(paths: &[PathBuf]) -> u64 {
 }
 
 /// Check whether writing `need` bytes to `dest` is plausible and whether any listed file exceeds FAT32.
+/// `need` is the packed size of everything queued, so too little space only warns: Skip and Replace
+/// can need less. `archive::extract` refuses each archive that really doesn't fit, by unpacked size.
 /// `fat_blocks`: per-file FAT32 refusals from `fatstage::plan` (already worded for the user).
 pub fn check_local_dest(dest: &Path, need: u64, fat_blocks: &[String]) -> PreflightReport {
     let mut issues = vec![];
@@ -64,9 +66,9 @@ pub fn check_local_dest(dest: &Path, need: u64, fat_blocks: &[String]) -> Prefli
     if let Some(f) = free {
         if need > f.saturating_sub(64 << 20) {
             issues.push(PreflightIssue {
-                level: "block".into(),
+                level: "warn".into(),
                 text: format!(
-                    "Not enough free space on {}: about {} needed, {} free.",
+                    "This may not fit on {}: at least {} to extract, {} free. Each archive is checked again before it starts.",
                     safecopy::plain(&dest.display().to_string()),
                     crate::download::human_size(need),
                     crate::download::human_size(f)
@@ -139,12 +141,17 @@ mod tests {
     use crate::testutil::TmpDir;
 
     #[test]
-    fn blocks_when_need_exceeds_free() {
+    fn warns_when_need_exceeds_free() {
         let d = TmpDir::new("pf-space");
         let p = d.path().join("big.bin");
         std::fs::write(&p, [0u8; 1024]).unwrap();
         let r = check_local_dest(d.path(), 1 << 40, &[]);
-        assert!(!r.ok);
-        assert!(r.issues.iter().any(|i| i.text.contains("free space")));
+        assert!(r.ok);
+        assert_eq!(r.issues.len(), 1);
+        assert_eq!(r.issues[0].level, "warn");
+        assert!(r.issues[0].text.contains("1099.5 GB to extract"), "{}", r.issues[0].text);
+        assert!(check_local_dest(d.path(), 1024, &[]).issues.is_empty());
+        // A FAT32 refusal still blocks.
+        assert!(!check_local_dest(d.path(), 1024, &["too big".into()]).ok);
     }
 }

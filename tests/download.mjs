@@ -115,10 +115,14 @@ check("R5 addendum: skip extract does not unlock sibling for mod_copy", /wasn't 
 const ungrantedR8 = path.join(TMP, "ungranted-r8");
 const nopeIso = path.join(TMP, "nope.iso");
 fs.mkdirSync(ungrantedR8, { recursive: true });
+// the ISO itself is a granted file, so only the output folder can be what's refused
+fs.writeFileSync(nopeIso, "x");
+await fetch(`http://127.0.0.1:${process.env.UNPACK_BRIDGE_PORT || 18790}/invoke/__test_grant`, { method: "POST", body: JSON.stringify({ paths: [nopeIso] }) });
 // R8: bridge enforces the same dest grant as the app for ISO → GOD / XEX
 const isoGrant = await p.evaluate(async (iso, dest) => { const out = []; for (const c of ["iso_to_god", "iso_to_xex"]) { try { await window.__TAURI__.core.invoke(c, { id: "g-" + c, path: iso, dest, title: null }); out.push("accepted"); } catch (e) { out.push(String(e)); } } return out; }, nopeIso, ungrantedR8);
 check("R8: ISO→GOD/XEX ungranted dest refused", isoGrant.every((x) => /wasn't picked/.test(x)) && fs.readdirSync(ungrantedR8).length === 0, isoGrant.join(" | "));
 fs.rmSync(ungrantedR8, { recursive: true, force: true });
+fs.rmSync(nopeIso, { force: true });
 // Homebrew Tools section (close mods overlay first so toolbar is clickable)
 await p.click("[data-mods-close]"); await wait(300);
 await p.click("[data-action=homebrew]"); await wait(400);

@@ -81,7 +81,7 @@ fn god_content_size(ct_dir: &Path) -> u64 {
             size += m.len();
         } else if m.is_dir() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".data") {
+            if name.to_ascii_lowercase().ends_with(".data") {
                 size += count_files(&path).0;
             }
         }
@@ -145,7 +145,7 @@ fn content_kind_for_tid_dir(tid_dir: &Path) -> Option<&'static str> {
     None
 }
 
-fn has_game_packages(tid_dir: &Path) -> bool {
+pub(crate) fn has_game_packages(tid_dir: &Path) -> bool {
     content_kind_for_tid_dir(tid_dir).is_some()
 }
 
@@ -394,7 +394,7 @@ fn push_profile_candidate(profiles: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
-fn profile_dirs_for_lib(lib: &Path) -> Vec<PathBuf> {
+pub(crate) fn profile_dirs_for_lib(lib: &Path) -> Vec<PathBuf> {
     let mut profiles = Vec::new();
     // 1.7.0 also listed TitleID folders straight under the library folder and under
     // <lib>\Games (a plain "GOD games" folder without a profile name); keep doing that.
@@ -428,6 +428,8 @@ fn count_files(p: &Path) -> (u64, usize) {
         return (0, 0);
     };
     rd.flatten()
+        // a half-copied file from a killed install isn't a DLC or an update
+        .filter(|e| !e.file_name().to_string_lossy().ends_with(crate::safecopy::PARTIAL))
         .filter_map(|e| fs::symlink_metadata(e.path()).ok())
         .filter(|m| m.is_file())
         .fold((0, 0), |(s, n), m| (s + m.len(), n + 1))
@@ -675,7 +677,9 @@ pub struct CopyResult {
     pub bytes: u64,
 }
 
-/// Copy a game's whole `<TitleID>` folder (GOD + DLC + TU) to `<target>/Content/0000000000000000/<TitleID>`.
+/// Copy a game's whole `<TitleID>` folder (GOD + DLC + TU) to `<target>/Content/0000000000000000/<TitleID>`,
+/// or an extracted game to `<target>/Games/<folder name>` (Aurora-style). The `Content` folder, its
+/// profile folder or the `Games` folder may be picked as `target` too.
 /// Free-space checked first. Never overwrites: identical files are skipped; a different file
 /// already at the same place stops the copy before anything is written.
 pub fn copy_to_usb(
@@ -684,8 +688,19 @@ pub fn copy_to_usb(
     progress: &mut dyn FnMut(u32, &str),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CopyResult, String> {
+    let named = |n: &str| target_root.file_name().is_some_and(|t| t.to_string_lossy().eq_ignore_ascii_case(n));
+    let in_profile = crate::contentdir::is_profile_dir(target_root);
     if crate::iso_extract::folder_title_id(game_dir).is_some() {
-        return copy_extracted_to_usb(game_dir, target_root, progress, cancelled);
+        if in_profile || named("Content") {
+            return Err("This is an extracted game; the console looks for it in Games, not Content. Pick the drive itself.".into());
+        }
+        let name = game_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Game".into());
+        let seg = PathBuf::from(crate::archive::safe_segment(&name));
+        let base = if named("Games") { seg } else { Path::new("Games").join(seg) };
+        return copy_tree(game_dir, target_root, &base, progress, cancelled);
     }
     let tid = game_dir
         .file_name()
@@ -696,149 +711,91 @@ pub fn copy_to_usb(
             "That folder isn't a game (TitleID folder with game content, or extracted folder with default.xex).".into(),
         );
     }
-    let dest = target_root
-        .join("Content")
-        .join("0000000000000000")
-        .join(&tid);
-    if let (Ok(a), Ok(b)) = (fs::canonicalize(game_dir), fs::canonicalize(&dest)) {
-        if a == b {
-            return Err("That's the same folder the game is already in.".into());
-        }
-    }
-    // Plan: every file, relative path, and whether it already exists identically.
-    let mut files = vec![];
+    const SHARED: &str = "0000000000000000";
+    let base = if in_profile {
+        PathBuf::from(&tid)
+    } else if named("Content") {
+        Path::new(SHARED).join(&tid)
+    } else {
+        Path::new("Content").join(SHARED).join(&tid)
+    };
+    copy_tree(game_dir, target_root, &base, progress, cancelled)
+}
+
+/// Everything under `src`: files with their sizes, and folders that hold nothing. Links are left
+/// out. A folder that can't be read is an error, so a copy never looks complete when it isn't.
+#[allow(clippy::type_complexity)]
+fn list_tree(src: &Path) -> Result<(Vec<(PathBuf, u64)>, Vec<PathBuf>), String> {
+    let (mut files, mut empty) = (vec![], vec![]);
     let mut st = vec![PathBuf::new()];
     while let Some(rel) = st.pop() {
-        let rd = fs::read_dir(game_dir.join(&rel)).map_err(|e| e.to_string())?;
-        for e in rd.flatten() {
-            let m = fs::symlink_metadata(e.path()).map_err(|e| e.to_string())?;
+        let at = src.join(&rel);
+        let bad = |e: std::io::Error| format!("Cannot read {}: {e}. Nothing was copied.", at.display());
+        let mut any = false;
+        for e in fs::read_dir(&at).map_err(bad)? {
+            let e = e.map_err(bad)?;
+            any = true;
+            let m = fs::symlink_metadata(e.path()).map_err(bad)?;
             let r = rel.join(e.file_name());
-            if m.is_dir() {
+            if m.is_dir() && !is_reparse_point(&e.path()) {
                 st.push(r);
             } else if m.is_file() {
                 files.push((r, m.len()));
             }
         }
-    }
-    let mut need = 0u64;
-    let mut todo = vec![];
-    let mut identical = 0;
-    for (r, len) in &files {
-        let d = dest.join(r);
-        match fs::symlink_metadata(&d) {
-            Ok(m) if m.is_file() && m.len() == *len && same_content(&game_dir.join(r), &d) => {
-                identical += 1
-            }
-            Ok(_) => {
-                return Err(format!(
-                    "{} already exists on the target with different content. Nothing was copied.",
-                    d.display()
-                ))
-            }
-            Err(_) => {
-                need += len;
-                todo.push((r.clone(), *len));
-            }
+        if !any {
+            empty.push(rel);
         }
     }
-    crate::safecopy::ensure_dir_under(target_root, Path::new("Content"))?;
-    crate::safecopy::fat_check(target_root, todo.iter().map(|(r, l)| (r.clone(), *l)))?;
-    if let Some(free) = crate::god::free_space(target_root) {
-        if free < need + 16 * 1024 * 1024 {
-            return Err(format!(
-                "Not enough free space on the target: needs {} MB, {} MB free.",
-                need / 1_048_576,
-                free / 1_048_576
-            ));
-        }
-    }
-    let total = need.max(1);
-    let mut done = 0u64;
-    let mut copied = 0;
-    let base = Path::new("Content").join("0000000000000000").join(&tid);
-    for (r, _len) in todo {
-        if cancelled() {
-            return Err(crate::archive::ERR_CANCELLED.into());
-        }
-        let label = r.display().to_string();
-        let wrote = crate::safecopy::copy_file_safe(
-            &game_dir.join(&r),
-            target_root,
-            &base.join(&r),
-            &mut |k| {
-                done += k;
-                progress(((done * 100) / total).min(100) as u32, &label);
-            },
-        )
-        .map_err(|e| format!("Copy failed for {}: {e}", r.display()))?;
-        if wrote {
-            copied += 1
-        } else {
-            identical += 1
-        }
-    }
-    Ok(CopyResult {
-        dest: dest.display().to_string(),
-        copied,
-        identical,
-        bytes: need,
-    })
+    files.sort();
+    Ok((files, empty))
 }
 
-/// Extracted game → `<USB>/Games/<folder name>` (Aurora-style). Same no-overwrite rules.
-fn copy_extracted_to_usb(
+/// Copy the tree `game_dir` to `target_root/base` under the rules of `copy_to_usb`.
+fn copy_tree(
     game_dir: &Path,
     target_root: &Path,
+    base: &Path,
     progress: &mut dyn FnMut(u32, &str),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CopyResult, String> {
-    let name = game_dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Game".into());
-    let seg = crate::archive::safe_segment(&name);
-    let dest = target_root.join("Games").join(&seg);
+    let dest = target_root.join(base);
     if let (Ok(a), Ok(b)) = (fs::canonicalize(game_dir), fs::canonicalize(&dest)) {
         if a == b {
             return Err("That's the same folder the game is already in.".into());
         }
     }
-    let mut files = vec![];
-    let mut st = vec![PathBuf::new()];
-    while let Some(rel) = st.pop() {
-        let rd = fs::read_dir(game_dir.join(&rel)).map_err(|e| e.to_string())?;
-        for e in rd.flatten() {
-            let m = fs::symlink_metadata(e.path()).map_err(|e| e.to_string())?;
-            let r = rel.join(e.file_name());
-            if m.is_dir() {
-                st.push(r);
-            } else if m.is_file() {
-                files.push((r, m.len()));
-            }
-        }
-    }
+    let (files, empty) = list_tree(game_dir)?;
     let mut need = 0u64;
     let mut todo = vec![];
     let mut identical = 0;
+    let mut same_size = vec![];
+    let differs = |d: &Path| {
+        format!(
+            "{} already exists on the target with different content. Nothing was copied.",
+            d.display()
+        )
+    };
+    // Sizes first: a clash that shows there is reported before reading gigabytes.
     for (r, len) in &files {
         let d = dest.join(r);
         match fs::symlink_metadata(&d) {
-            Ok(m) if m.is_file() && m.len() == *len && same_content(&game_dir.join(r), &d) => {
-                identical += 1
-            }
-            Ok(_) => {
-                return Err(format!(
-                    "{} already exists on the target with different content. Nothing was copied.",
-                    d.display()
-                ))
-            }
+            Ok(m) if m.is_file() && m.len() == *len => same_size.push(r),
+            Ok(_) => return Err(differs(&d)),
             Err(_) => {
                 need += len;
                 todo.push((r.clone(), *len));
             }
         }
     }
-    crate::safecopy::ensure_dir_under(target_root, Path::new("Games"))?;
+    for r in same_size {
+        progress(0, &format!("Checking what is already there: {}", r.display()));
+        let d = dest.join(r);
+        if !crate::safecopy::same_file_content(&game_dir.join(r), &d, cancelled)? {
+            return Err(differs(&d));
+        }
+        identical += 1;
+    }
     crate::safecopy::fat_check(target_root, todo.iter().map(|(r, l)| (r.clone(), *l)))?;
     if let Some(free) = crate::god::free_space(target_root) {
         if free < need + 16 * 1024 * 1024 {
@@ -849,16 +806,16 @@ fn copy_extracted_to_usb(
             ));
         }
     }
+    crate::safecopy::ensure_dir_under(target_root, base)?;
     let total = need.max(1);
     let mut done = 0u64;
     let mut copied = 0;
-    let base = Path::new("Games").join(&seg);
     for (r, _len) in todo {
         if cancelled() {
             return Err(crate::archive::ERR_CANCELLED.into());
         }
         let label = r.display().to_string();
-        let wrote = crate::safecopy::copy_file_safe(
+        let wrote = crate::safecopy::copy_file_safe_with(
             &game_dir.join(&r),
             target_root,
             &base.join(&r),
@@ -866,13 +823,23 @@ fn copy_extracted_to_usb(
                 done += k;
                 progress(((done * 100) / total).min(100) as u32, &label);
             },
+            cancelled,
         )
-        .map_err(|e| format!("Copy failed for {}: {e}", r.display()))?;
+        .map_err(|e| {
+            if e == crate::archive::ERR_CANCELLED {
+                e
+            } else {
+                format!("Copy failed for {}: {e}", r.display())
+            }
+        })?;
         if wrote {
             copied += 1
         } else {
             identical += 1
         }
+    }
+    for r in empty.iter().filter(|r| !r.as_os_str().is_empty()) {
+        crate::safecopy::ensure_dir_under(target_root, &base.join(r))?;
     }
     Ok(CopyResult {
         dest: dest.display().to_string(),
@@ -880,27 +847,6 @@ fn copy_extracted_to_usb(
         identical,
         bytes: need,
     })
-}
-
-fn same_content(a: &Path, b: &Path) -> bool {
-    use std::io::Read;
-    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
-        return false;
-    };
-    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    loop {
-        let na = fa.read(&mut ba).unwrap_or(usize::MAX);
-        let nb = fb.read(&mut bb).unwrap_or(usize::MAX - 1);
-        if na != nb {
-            return false;
-        }
-        if na == 0 {
-            return true;
-        }
-        if ba[..na] != bb[..nb] {
-            return false;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -991,6 +937,44 @@ mod tests {
         );
         assert!(usb.join("Games/My Halo/default.xex").is_file());
         fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn copy_to_usb_accepts_the_content_or_games_folder_itself() {
+        let d = tmp("usb-content");
+        let g = d.join("lib/4D5307E6");
+        fs::create_dir_all(g.join("00007000/ABCDEF01.data")).unwrap();
+        make_stfs(&g.join("00007000/ABCDEF01"), b"LIVE", 0x7000, 0x4D53_07E6, "Halo 3", b"");
+        fs::write(g.join("00007000/ABCDEF01.data/Data0000"), b"x").unwrap();
+        for (i, pick) in ["", "Content", "Content/0000000000000000"].iter().enumerate() {
+            let usb = d.join(format!("usb{i}"));
+            fs::create_dir_all(usb.join(pick)).unwrap();
+            copy_to_usb(&g, &usb.join(pick), &mut |_, _| {}, &|| false).unwrap();
+            let at = usb.join("Content/0000000000000000/4D5307E6/00007000/ABCDEF01.data/Data0000");
+            assert!(at.is_file(), "picked {pick:?}");
+        }
+        let x = d.join("lib/My Halo");
+        fs::create_dir_all(x.join("saves")).unwrap();
+        fs::write(x.join("default.xex"), crate::iso_extract::tests::minimal_xex(0x4156_0817)).unwrap();
+        let usb = d.join("usbx");
+        fs::create_dir_all(usb.join("Games")).unwrap();
+        fs::create_dir_all(usb.join("Content")).unwrap();
+        copy_to_usb(&x, &usb.join("Games"), &mut |_, _| {}, &|| false).unwrap();
+        assert!(usb.join("Games/My Halo/default.xex").is_file());
+        assert!(usb.join("Games/My Halo/saves").is_dir(), "empty folders are copied too");
+        assert!(copy_to_usb(&x, &usb.join("Content"), &mut |_, _| {}, &|| false).unwrap_err().contains("drive itself"));
+    }
+    #[test]
+    fn copy_to_usb_can_be_cancelled_while_comparing() {
+        let d = tmp("usb-cancel");
+        let g = d.join("lib/4D5307E6");
+        fs::create_dir_all(g.join("00007000")).unwrap();
+        make_stfs(&g.join("00007000/ABCDEF01"), b"LIVE", 0x7000, 0x4D53_07E6, "Halo 3", b"");
+        let usb = d.join("usb");
+        fs::create_dir_all(&usb).unwrap();
+        copy_to_usb(&g, &usb, &mut |_, _| {}, &|| false).unwrap();
+        let mut seen = String::new();
+        assert_eq!(copy_to_usb(&g, &usb, &mut |_, f| seen = f.into(), &|| true).unwrap_err(), crate::archive::ERR_CANCELLED);
+        assert!(seen.contains("already there"), "{seen}");
     }
     /// A DashLaunch `launch.ini` that is already on the drive is never replaced or removed by a copy.
     #[test]

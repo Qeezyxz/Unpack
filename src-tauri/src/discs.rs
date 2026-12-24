@@ -42,7 +42,9 @@ fn digit_after_label(haystack: &str, label: &str) -> Option<u8> {
         let rest =
             haystack[abs..].trim_start_matches([' ', '-', '_', '.', '#']);
         if let Some(ch) = rest.chars().next() {
-            if let Some(d) = ch.to_digit(10) {
+            // "DVD5" and "DVD9" are disc sizes that dumps carry in their names, not disc numbers.
+            let size = label == "dvd" && rest.len() == haystack[abs..].len() && matches!(ch, '5' | '9');
+            if let Some(d) = ch.to_digit(10).filter(|_| !size) {
                 if (1..=9).contains(&d) {
                     return Some(d as u8);
                 }
@@ -205,6 +207,8 @@ pub fn converted_in_folder(dest: &Path, title_id: &str) -> Vec<u8> {
     if title_id.len() != 8 || !title_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return vec![];
     }
+    // A Content folder (or a drive holding one) keeps its games in the profile folder.
+    let dest = crate::contentdir::resolve(dest).unwrap_or_else(|| dest.to_path_buf());
     let dir = dest.join(title_id.to_ascii_uppercase()).join("00007000");
     let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
     let mut v = vec![];
@@ -320,6 +324,17 @@ pub fn disc_status(
         String::new()
     };
     DiscStatus { title_id, disc: my_disc, count, slots, missing, line }
+}
+
+/// Let the page use the discs that `disc_status` found next to an ISO the user picked. Picking one
+/// file grants only that file, so without this the "convert them together" offer would be refused.
+/// Session-only, and only those exact ISO files: never their folder.
+pub fn grant_found_discs(st: &DiscStatus, grants: &crate::safecopy::Grants) {
+    for s in st.slots.iter().filter(|s| s.state == "next_to_it") {
+        if let Some(p) = &s.path {
+            grants.grant_session(Path::new(p));
+        }
+    }
 }
 
 // ---------- session registry of output folders ----------
@@ -487,6 +502,8 @@ mod tests {
         assert_eq!(h("Game disc0.iso"), None);
         assert_eq!(h("Discworld.iso"), None);
         assert_eq!(h("Halo 3.iso"), None);
+        assert_eq!(h("Game.XBOX360.DVD9.iso"), None);
+        assert_eq!(h("Game DVD5 (Disc 2).iso"), Some(2));
     }
 
     #[test]

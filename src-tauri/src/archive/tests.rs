@@ -2107,7 +2107,7 @@ fn r26_stale_staging_is_swept_or_reported() {
         std::os::unix::fs::symlink(d.join("target.lock"), d.join(".unpack-tmp-link.lock")).unwrap();
     }
     let mut w = vec![];
-    sweep_stale_staging(d, &d.join(".unpack-tmp-own"), &mut w);
+    sweep_stale_staging(d, &d.join(".unpack-tmp-own"), STAGING_PREFIX, &mut w);
     assert!(!d.join(".unpack-tmp-dead").exists() && !d.join(".unpack-tmp-dead.lock").exists());
     assert!(!d.join(".unpack-tmp-orphan.lock").exists());
     assert!(d.join(".unpack-tmp-busy/sub/f").exists() && d.join(".unpack-tmp-busy.lock").exists(), "in use: untouched");
@@ -2833,7 +2833,7 @@ fn k2_rename_during_replace_stops_and_rolls_back() {
     let away = td.path().join("away");
     let away_c = away.clone();
     *REPLACE_PAUSE.lock().unwrap() = Some(Box::new(move |n| {
-        if n == 4 {
+        if std::thread::current().name() == Some("k2-rename") && n == 4 {
             fs::rename(&dst_c, &away_c).unwrap();
             fs::create_dir_all(&dst_c).unwrap();
         }
@@ -2938,4 +2938,103 @@ fn k2_folder_identity_mismatch_is_detected() {
     fs::create_dir_all(&ct).unwrap();
     let err = lock.ensure_same_folder().unwrap_err();
     assert!(err.contains("moved or renamed"), "{err}");
+}
+
+/// 7-Zip only warns about a source it can't read; the app must not call that a success.
+#[cfg(unix)]
+#[test]
+fn create_refuses_to_drop_unreadable_files_silently() {
+    let d = tmp("create-warn");
+    let src = d.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("good.txt"), "ok").unwrap();
+    std::os::unix::fs::symlink("/nope/missing", src.join("gone.txt")).unwrap();
+    for fmt in ["zip", "7z"] {
+        let out = d.join(format!("o.{fmt}"));
+        fs::write(&out, "earlier archive").unwrap();
+        let e = create(&exe(), std::slice::from_ref(&src), &out, fmt, None, 1, &Jobs::default(), "cw", &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("gone.txt") && e.contains("not created"), "{e}");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "earlier archive");
+    }
+    assert_eq!(files_under(&d).iter().filter(|f| f.contains(".unpack")).count(), 0);
+}
+
+#[test]
+fn create_names_two_items_that_clash() {
+    let d = tmp("create-dup");
+    for s in ["a", "b"] {
+        fs::create_dir_all(d.join(s)).unwrap();
+    }
+    fs::write(d.join("a/Same.txt"), "1").unwrap();
+    fs::write(d.join("b/same.TXT"), "2").unwrap();
+    let e = create(&exe(), &[d.join("a/Same.txt"), d.join("b/same.TXT")], &d.join("o.zip"), "zip", None, 1, &Jobs::default(), "cd", &mut |_, _| {}).unwrap_err();
+    assert!(e.contains("both named"), "{e}");
+    assert!(!d.join("o.zip").exists());
+}
+
+#[test]
+fn warning_lines_keep_the_reason_once() {
+    let w = warning_lines("\nWARNING: errno=2 : No such file\nC:\\x\\dang\n\n\nScan WARNINGS for files and folders:\n\nC:\\x\\dang : errno=2 : No such file\n----------------\nScan WARNINGS: 1\n");
+    assert_eq!(w, ["C:\\x\\dang : errno=2 : No such file"]);
+    assert_eq!(warning_lines("").len(), 1);
+}
+
+/// Replace swaps files; it never deletes a folder because the archive has a file of that name.
+#[test]
+fn replace_keeps_what_is_a_different_kind() {
+    let d = tmp("replace-kind");
+    let z = d.join("k.zip");
+    write_zip(&z, &[("save", b"new file", 0), ("data/x.txt", b"new", 0), ("same.txt", b"new", 0)]);
+    let out = d.join("out");
+    fs::create_dir_all(out.join("save/deep")).unwrap();
+    fs::write(out.join("save/deep/mine.sav"), "precious").unwrap();
+    fs::write(out.join("data"), "old file").unwrap();
+    fs::write(out.join("same.txt"), "old").unwrap();
+    let r = extract(
+        &exe(),
+        &ExtractOptions { archive: &z, dest_parent: &out, password: None, collision: Collision::Replace, layout: Layout::Here, skip_junk: true, nested: false },
+        &Jobs::default(),
+        "rk",
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(files_under(&out), ["data-old", "data/x.txt", "same.txt", "save", "save-old/deep/mine.sav"]);
+    assert_eq!(fs::read_to_string(out.join("same.txt")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(out.join("save-old/deep/mine.sav")).unwrap(), "precious");
+    assert_eq!(r.warnings.iter().filter(|w| w.contains("was kept as")).count(), 2, "{:?}", r.warnings);
+}
+
+#[test]
+fn space_problem_compares_the_unpacked_size() {
+    let e = |size, dir| Entry { path: "x".into(), size, dir, encrypted: false };
+    let mut l = Listing { entries: vec![e(3 << 30, false), e(2 << 30, false), e(9 << 40, true)], format: "7z".into(), encrypted: false };
+    let at = Path::new("/out");
+    assert_eq!(space_problem(&l, at, Some(5 << 30)), None);
+    assert_eq!(space_problem(&l, at, None), None);
+    let m = space_problem(&l, at, Some(4 << 30)).unwrap();
+    assert!(m.contains("unpacks to 5.0 GB") && m.contains("4.0 GB is free"), "{m}");
+    l.format = "gz".into();
+    assert_eq!(space_problem(&l, at, Some(1)), None);
+}
+
+/// A damaged archive that still lists some entries: the message is the error, not the listing.
+#[test]
+fn damaged_archive_error_stays_short() {
+    let d = tmp("short-err");
+    let z = d.join("bad.zip");
+    let names: Vec<String> = (0..500).map(|i| format!("file-{i}")).collect();
+    let entries: Vec<(&str, &[u8], u32)> = names.iter().map(|n| (n.as_str(), &b"x"[..], 0)).collect();
+    write_zip(&z, &entries);
+    let mut b = fs::read(&z).unwrap();
+    b.truncate(b.len() / 2);
+    fs::write(&z, b).unwrap();
+    let e = list(&exe(), &z, None).unwrap_err();
+    assert!(e.len() < 600 && !e.contains("file-3"), "{} bytes: {}", e.len(), &e[..e.len().min(300)]);
+}
+
+#[test]
+fn stem_covers_every_archive_type() {
+    for (f, want) in [("a.cab", "a"), ("Pack.WIM", "Pack"), ("b.zipx", "b"), ("c.lzma", "c"), ("d.arj", "d")] {
+        assert_eq!(archive_stem(Path::new(f)), want);
+    }
 }

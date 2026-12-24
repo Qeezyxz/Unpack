@@ -268,16 +268,22 @@ pub fn join_remote(segs: &[String]) -> String {
     format!("/{}", segs.join("/"))
 }
 
-/// Name used while uploading (fits the 42-char limit).
+/// Name used while uploading (fits the 42-char limit). A long name is cut and gets a short hash of
+/// the full name, so two long names that start the same never share one `.part`.
 pub fn part_name(name: &str) -> String {
     if name.len() + PART.len() <= FATX_MAX {
         format!("{name}{PART}")
     } else {
-        let mut cut = FATX_MAX - PART.len() - 1;
+        use sha2::{Digest, Sha256};
+        let tag: String = Sha256::digest(name.as_bytes())[..3]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut cut = FATX_MAX - PART.len() - 1 - tag.len();
         while !name.is_char_boundary(cut) {
             cut -= 1;
         }
-        format!("{}~{PART}", &name[..cut])
+        format!("{}~{tag}{PART}", &name[..cut])
     }
 }
 
@@ -299,6 +305,13 @@ fn io_err(e: std::io::Error) -> String {
         }
         _ => format!("Network error: {e}"),
     }
+}
+
+/// Errors that mean the link to the console went away (not that the console said no).
+fn is_drop(e: &str) -> bool {
+    ["connection to the console dropped", "closed the connection", "stopped answering"]
+        .iter()
+        .any(|k| e.contains(k))
 }
 
 /// A reply (or text) that means the console's drive has no room left.
@@ -485,8 +498,13 @@ impl Ftp {
         Ok(s)
     }
 
+    /// Ok(false) = the folder isn't there. "Busy" / "not logged in" replies are errors: read as
+    /// "missing" they would hide files that are really on the console.
     pub fn cwd(&mut self, segs: &[String]) -> Result<bool, String> {
-        let (c, _) = self.cmd(&format!("CWD {}", join_remote(segs)))?;
+        let (c, t) = self.cmd(&format!("CWD {}", join_remote(segs)))?;
+        if matches!(c, 421 | 425 | 426 | 530) {
+            return Err(format!("Couldn't open {}: {c} {t}", join_remote(segs)));
+        }
         Ok(c / 100 == 2)
     }
 
@@ -598,6 +616,9 @@ impl Ftp {
     ) -> Result<u64, String> {
         let mut f = open_no_follow(local)?;
         let mut offset = offset;
+        // PASV first: REST must be the command right before STOR, since some servers forget the
+        // offset when anything else comes between them.
+        let mut d = self.pasv()?;
         if offset > 0 {
             let (c, _) = self.cmd(&format!("REST {offset}"))?;
             if c != 350 {
@@ -608,7 +629,6 @@ impl Ftp {
         f.seek(std::io::SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
         progress(offset);
-        let mut d = self.pasv()?;
         let (c, t) = self.cmd(&format!("STOR {}", join_remote(remote)))?;
         if c != 150 && c != 125 {
             if reply_means_full(c, &t) {
@@ -694,7 +714,11 @@ impl Ftp {
             let _ = d.shutdown(std::net::Shutdown::Both);
         }
         drop(d);
-        let _ = self.reply()?;
+        let (c, t) = self.reply()?;
+        // Unless Unpack stopped it on purpose, a transfer the console reports as failed is cut short.
+        if !more && c / 100 != 2 {
+            return Err(format!("Reading {} was cut short: {c} {t}", join_remote(segs)));
+        }
         if more && whole {
             return Err(format!(
                 "{} is larger than {} bytes.",
@@ -894,6 +918,13 @@ struct ResumeRecord {
     mtime_ns: u128,
     offset: u64,
     sha256: String,
+    /// true: the console confirmed it holds exactly `offset` bytes. false: the connection died
+    /// before it could be asked, so `offset` is the most it can hold (all of it hashed).
+    #[serde(default = "yes")]
+    exact: bool,
+}
+fn yes() -> bool {
+    true
 }
 
 fn record_path(con_dir: &Path, addr: SocketAddr, part: &[String]) -> PathBuf {
@@ -936,12 +967,28 @@ fn prefix_sha(local: &Path, n: u64) -> Option<String> {
 }
 
 /// After a failed/cancelled upload: ask the console how much of the .part it holds and record
-/// it with the hash of exactly those local bytes. Best effort; no record = restart next time.
-fn save_record(ftp: &mut Ftp, dir: &Path, addr: SocketAddr, part: &[String], local: &Path) {
+/// it with the hash of exactly those local bytes. When the connection is gone it can't be asked, so
+/// the record covers `handed`, the most bytes that can have reached it. Best effort; no record =
+/// restart next time.
+fn save_record(
+    ftp: &mut Ftp,
+    dir: &Path,
+    addr: SocketAddr,
+    part: &[String],
+    local: &Path,
+    handed: u64,
+) {
     let _ = (|| -> Option<()> {
-        let have = ftp.size_of(part).ok()??;
         let (l, len, mtime_ns) = local_ident(local)?;
-        if have == 0 || have == u64::MAX || have >= len {
+        let _ = ftp.w.set_read_timeout(Some(Duration::from_secs(10)));
+        let asked = ftp.size_of(part);
+        let _ = ftp.w.set_read_timeout(Some(IO_TIMEOUT));
+        let (have, exact) = match asked {
+            Ok(Some(n)) if n < len => (n, true),
+            Ok(_) => return None,
+            Err(_) => (handed.min(len), false),
+        };
+        if have == 0 {
             return None;
         }
         let rec = ResumeRecord {
@@ -950,6 +997,7 @@ fn save_record(ftp: &mut Ftp, dir: &Path, addr: SocketAddr, part: &[String], loc
             mtime_ns,
             offset: have,
             sha256: prefix_sha(local, have)?,
+            exact,
         };
         std::fs::create_dir_all(dir).ok()?;
         let p = record_path(dir, addr, part);
@@ -960,7 +1008,8 @@ fn save_record(ftp: &mut Ftp, dir: &Path, addr: SocketAddr, part: &[String], loc
 }
 
 /// Resume only when the record matches the source now (path, size, mtime, hash of the prefix)
-/// and the console's .part is exactly the recorded size. Anything else: start from 0.
+/// and the console's .part is the recorded size (at most that, when the connection died before the
+/// console could be asked). Anything else: start from 0.
 fn record_allows(
     dir: &Path,
     addr: SocketAddr,
@@ -980,7 +1029,7 @@ fn record_allows(
     rec.local == l
         && rec.len == len
         && rec.mtime_ns == mtime_ns
-        && rec.offset == remote_have
+        && (rec.offset == remote_have || (!rec.exact && remote_have < rec.offset))
         && remote_have > 0
         && prefix_sha(local, rec.offset).as_deref() == Some(rec.sha256.as_str())
 }
@@ -999,60 +1048,146 @@ struct Job<'a> {
 
 enum Msg {
     Bytes(u64, String),
+    /// Bytes counted before that have to be sent again.
+    Rewind(u64),
+    /// Shown instead of the speed until bytes move again.
+    Note(String),
     Done { resumed: bool, sent: u64 },
     Fail(String),
 }
 
-/// Upload one planned file on `ftp`: STOR (REST-resumed) to .part, rename, verify the final size.
-/// Returns the resume offset really used.
+/// Waits before each reconnect after a dropped connection.
+#[cfg(not(test))]
+const RECONNECT_MS: [u64; 4] = [2_000, 5_000, 10_000, 20_000];
+#[cfg(test)]
+const RECONNECT_MS: [u64; 4] = [20, 40, 60, 80];
+
+/// What one upload worker shares with the others.
+struct Shared<'a> {
+    con: &'a Console,
+    known: &'a std::sync::Mutex<std::collections::HashSet<Vec<String>>>,
+    tx: std::sync::mpsc::Sender<Msg>,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+/// `send_one`, reconnecting and resuming when the connection drops (a Wi-Fi blip in a long send).
+/// `again`: the file was tried before, so ask the console what it holds instead of using the plan.
+fn send_file(ftp: &mut Ftp, sh: &Shared, j: &Job, mut again: bool) -> Result<u64, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut tries = 0;
+    loop {
+        let mut counted = 0u64;
+        let mut err = match send_one(ftp, sh, j, again, &mut counted) {
+            Ok(off) => return Ok(off),
+            Err(e) => e,
+        };
+        let _ = sh.tx.send(Msg::Rewind(counted));
+        // Connect again; a try that can't connect uses up one of the waits too.
+        loop {
+            if !is_drop(&err) || tries >= RECONNECT_MS.len() {
+                return Err(err);
+            }
+            let _ = sh.tx.send(Msg::Note(format!(
+                "Connection dropped. Reconnecting (try {} of {})…",
+                tries + 1,
+                RECONNECT_MS.len()
+            )));
+            let until = std::time::Instant::now() + Duration::from_millis(RECONNECT_MS[tries]);
+            tries += 1;
+            while std::time::Instant::now() < until {
+                if sh.stop.load(Relaxed) {
+                    return Err(crate::archive::ERR_CANCELLED.into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Free the old session first: many consoles allow only one.
+            let _ = ftp.w.shutdown(std::net::Shutdown::Both);
+            match Ftp::connect(sh.con.addr, &sh.con.user, &sh.con.pass) {
+                Ok(f) => {
+                    *ftp = f;
+                    break;
+                }
+                Err(e) if is_drop(&e) => err = e,
+                Err(_) => {} // refused or busy: it may still be coming back
+            }
+        }
+        again = true;
+    }
+}
+
+/// Upload one planned file on `ftp`: STOR (REST-resumed) to .part, rename, verify the final
+/// size. Returns the resume offset really used. `counted`: bytes reported as progress.
 fn send_one(
     ftp: &mut Ftp,
-    addr: SocketAddr,
-    rd: Option<&Path>,
+    sh: &Shared,
     j: &Job,
-    known: &std::sync::Mutex<std::collections::HashSet<Vec<String>>>,
-    tx: &std::sync::mpsc::Sender<Msg>,
-    stop: &std::sync::atomic::AtomicBool,
+    again: bool,
+    counted: &mut u64,
 ) -> Result<u64, String> {
+    let (addr, rd) = (sh.con.addr, sh.con.resume_dir.as_deref());
     {
-        let mut k = known.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut k = sh.known.lock().unwrap_or_else(|p| p.into_inner()).clone();
         ftp.mkdirs(&j.parent, &mut k)?;
-        known.lock().unwrap_or_else(|p| p.into_inner()).extend(k);
+        sh.known.lock().unwrap_or_else(|p| p.into_inner()).extend(k);
     }
     let mut part_segs = j.parent.clone();
     part_segs.push(j.part.clone());
     let label = j.pf.rel.join("/");
-    let offset = match rd {
-        Some(d) if j.offset > 0 && record_allows(d, addr, &part_segs, &j.pf.local, j.offset) => {
-            j.offset
+    let have = if again {
+        let part = ftp.size_of(&part_segs)?;
+        // The connection can drop after the rename went through but before the console said so.
+        if part.is_none() && ftp.size_of(&j.full)? == Some(j.pf.len) {
+            let _ = sh.tx.send(Msg::Bytes(j.pf.len, String::new()));
+            return Ok(0);
         }
+        part.filter(|n| *n < j.pf.len).unwrap_or(0)
+    } else {
+        j.offset
+    };
+    let mut offset = match rd {
+        Some(d) if have > 0 && record_allows(d, addr, &part_segs, &j.pf.local, have) => have,
         _ => 0,
     };
-    // The first callback is the resume offset: counted as done, not as speed.
-    let mut first = true;
-    let used = match ftp.stor(
-        &j.pf.local,
-        offset,
-        &part_segs,
-        &mut |k| {
-            let l = if std::mem::take(&mut first) {
-                String::new()
-            } else {
-                label.clone()
-            };
-            let _ = tx.send(Msg::Bytes(k, l));
-        },
-        &|| stop.load(std::sync::atomic::Ordering::Relaxed),
-    ) {
-        Ok(u) => u,
-        Err(e) => {
-            if let Some(d) = rd { save_record(ftp, d, addr, &part_segs, &j.pf.local) }
-            return Err(e);
+    let used = loop {
+        // The first callback is the resume offset: counted as done, not as speed.
+        let mut first = true;
+        let r = ftp.stor(
+            &j.pf.local,
+            offset,
+            &part_segs,
+            &mut |k| {
+                let l = if std::mem::take(&mut first) {
+                    String::new()
+                } else {
+                    label.clone()
+                };
+                *counted += k;
+                let _ = sh.tx.send(Msg::Bytes(k, l));
+            },
+            &|| sh.stop.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let used = match r {
+            Ok(u) => u,
+            Err(e) => {
+                if let Some(d) = rd {
+                    // A chunk that failed half-way isn't in `counted`, but may be on the console.
+                    save_record(ftp, d, addr, &part_segs, &j.pf.local, *counted + CHUNK as u64)
+                }
+                return Err(e);
+            }
+        };
+        if let Some(d) = rd {
+            drop_record(d, addr, &part_segs);
         }
+        // Check a resumed .part before it gets the real name: a server that accepts REST but
+        // doesn't honour it leaves the wrong size. It's our own upload, so send it all again.
+        // (A fresh upload is checked once, after the rename, to keep small files quick.)
+        if used == 0 || ftp.size_of(&part_segs)? == Some(j.pf.len) {
+            break used;
+        }
+        let _ = sh.tx.send(Msg::Rewind(std::mem::take(counted)));
+        offset = 0;
     };
-    if let Some(d) = rd {
-        drop_record(d, addr, &part_segs);
-    }
     // Right before the rename: the final name must still be free (it may have appeared since
     // the plan; many servers let RNTO replace a file).
     if let Some(n) = ftp.size_of(&j.full)? {
@@ -1106,6 +1241,13 @@ pub fn send(
     let (files, links) = plan_local(src, contents_only)?;
     if files.is_empty() {
         return Err("Nothing to send (no files, links are skipped).".into());
+    }
+    if let Some(f) = files.iter().find(|f| f.len > crate::safecopy::FAT_MAX) {
+        return Err(format!(
+            "{} is {}, and the Xbox drive can't store a file of 4 GB or more. Nothing was sent. If it's a game ISO, convert it to GOD or an extracted folder first.",
+            f.rel.join("/"),
+            crate::download::human_size(f.len)
+        ));
     }
     let mut ftp = Ftp::connect(con.addr, &con.user, &con.pass)?;
     // Plan against the console: one LIST per remote folder, nothing per file.
@@ -1201,49 +1343,44 @@ pub fn send(
     let used = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for mut f in conns {
-            let (tx, next, stop, known, retry, alive, used) =
-                (tx.clone(), &next, &stop, &known, &retry, &alive, &used);
+            let (next, retry, alive, used) = (&next, &retry, &alive, &used);
+            let sh = Shared {
+                con,
+                known: &known,
+                tx: tx.clone(),
+                stop: &stop,
+            };
             sc.spawn(move || {
                 use std::sync::atomic::Ordering::Relaxed;
                 let mut did_one = false;
                 loop {
-                    if stop.load(Relaxed) {
+                    if sh.stop.load(Relaxed) {
                         break;
                     }
-                    let i = match retry.lock().unwrap_or_else(|p| p.into_inner()).pop() {
-                        Some(i) => i,
-                        None => next.fetch_add(1, Relaxed),
-                    };
+                    let back = retry.lock().unwrap_or_else(|p| p.into_inner()).pop();
+                    let i = back.unwrap_or_else(|| next.fetch_add(1, Relaxed));
                     let Some(j) = todo.get(i) else { break };
-                    match send_one(
-                        &mut f,
-                        con.addr,
-                        con.resume_dir.as_deref(),
-                        j,
-                        known,
-                        &tx,
-                        stop,
-                    ) {
+                    match send_file(&mut f, &sh, j, back.is_some()) {
                         Ok(off) => {
                             if !did_one {
                                 did_one = true;
                                 used.fetch_add(1, Relaxed);
                             }
-                            let _ = tx.send(Msg::Done {
+                            let _ = sh.tx.send(Msg::Done {
                                 resumed: off > 0,
                                 sent: j.pf.len - off,
                             });
                         }
                         Err(e)
-                            if (e.contains(": 425") || e.contains(": 421"))
+                            if (e.contains(": 425") || e.contains(": 421") || is_drop(&e))
                                 && alive.load(Relaxed) > 1 =>
                         {
                             retry.lock().unwrap_or_else(|p| p.into_inner()).push(i);
                             break;
                         }
                         Err(e) => {
-                            stop.store(true, Relaxed);
-                            let _ = tx.send(Msg::Fail(e));
+                            sh.stop.store(true, Relaxed);
+                            let _ = sh.tx.send(Msg::Fail(e));
                             alive.fetch_sub(1, Relaxed);
                             return;
                         }
@@ -1258,6 +1395,7 @@ pub fn send(
         let (mut done, mut fresh) = (0u64, 0u64);
         let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
         let mut label = String::new();
+        let mut note: Option<String> = None;
         // speed over a sliding window (~3 s)
         let mut window: std::collections::VecDeque<(std::time::Instant, u64)> = Default::default();
         loop {
@@ -1267,8 +1405,11 @@ pub fn send(
                     if !l.is_empty() {
                         fresh += k;
                         label = l;
+                        note = None;
                     }
                 }
+                Ok(Msg::Rewind(k)) => done = done.saturating_sub(k),
+                Ok(Msg::Note(n)) => note = Some(n),
                 Ok(Msg::Done { resumed, sent }) => {
                     res.sent += 1;
                     res.bytes += sent;
@@ -1313,10 +1454,10 @@ pub fn send(
                 } else {
                     String::new()
                 };
-                progress(
-                    ((done * 100) / total).min(99) as u32,
-                    &format!("{label} · {:.1} MB/s{eta}", bps / 1_048_576.0),
-                );
+                let line = note
+                    .clone()
+                    .unwrap_or_else(|| format!("{label} · {:.1} MB/s{eta}", bps / 1_048_576.0));
+                progress(((done * 100) / total).min(99) as u32, &line);
             }
         }
         res.seconds = t0.elapsed().as_secs_f64();
@@ -1327,16 +1468,14 @@ pub fn send(
     if first_err.is_none() && !left.is_empty() && !cancelled() {
         let mut f = Ftp::connect(con.addr, &con.user, &con.pass)?;
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        let sh = Shared {
+            con,
+            known: &known,
+            tx,
+            stop: &stop,
+        };
         for i in left {
-            let off = send_one(
-                &mut f,
-                con.addr,
-                con.resume_dir.as_deref(),
-                &todo[i],
-                &known,
-                &tx,
-                &stop,
-            )?;
+            let off = send_file(&mut f, &sh, &todo[i], true)?;
             res.sent += 1;
             res.bytes += todo[i].pf.len - off;
             if off > 0 {
@@ -1361,6 +1500,74 @@ pub fn send(
         ),
     );
     Ok(res)
+}
+
+/// Rename / delete rules shared by the app and the test bridge.
+fn editable(segs: &[String], what: &str) -> Result<(), String> {
+    if let Some(m) = protected_remote(segs) {
+        return Err(m);
+    }
+    if segs.iter().any(|x| x.eq_ignore_ascii_case("launch.ini")) {
+        return Err(format!("launch.ini can't be {what} from here."));
+    }
+    Ok(())
+}
+
+/// Browser "New folder".
+pub fn make_folder(con: &Console, path: &str) -> Result<(), String> {
+    let segs = split_remote(path)?;
+    if segs.len() < 2 {
+        return Err("Pick a folder inside a drive, not the drive root.".into());
+    }
+    if segs.last().is_some_and(|s| s.eq_ignore_ascii_case("launch.ini")) {
+        return Err("launch.ini can't be created here.".into());
+    }
+    let mut f = Ftp::connect(con.addr, &con.user, &con.pass)?;
+    let r = f.mkdirs(&segs, &mut std::collections::HashSet::new());
+    f.quit();
+    r
+}
+
+/// Browser "Rename". Many servers let RNTO replace a file, so a name that's taken is refused first.
+pub fn rename_entry(con: &Console, from: &str, to: &str) -> Result<(), String> {
+    let (a, b) = (split_remote(from)?, split_remote(to)?);
+    editable(&a, "renamed")?;
+    editable(&b, "renamed")?;
+    let mut f = Ftp::connect(con.addr, &con.user, &con.pass)?;
+    let r = (|| {
+        let same_file = a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.eq_ignore_ascii_case(y));
+        // SIZE doesn't answer for folders, so look with CWD too.
+        if !same_file && (f.size_of(&b)?.is_some() || f.cwd(&b)?) {
+            return Err(format!(
+                "{} already exists on the console; not replacing it.",
+                join_remote(&b)
+            ));
+        }
+        let (c, t) = f.cmd(&format!("RNFR {}", join_remote(&a)))?;
+        if c != 350 {
+            return Err(format!("The console refused to rename {}: {c} {t}", join_remote(&a)));
+        }
+        let (c, t) = f.cmd(&format!("RNTO {}", join_remote(&b)))?;
+        if c / 100 != 2 {
+            return Err(format!("Rename to {} failed: {c} {t}", join_remote(&b)));
+        }
+        Ok(())
+    })();
+    f.quit();
+    r
+}
+
+/// Browser "Delete" (one file; folders aren't deleted).
+pub fn delete_entry(con: &Console, path: &str) -> Result<(), String> {
+    let segs = split_remote(path)?;
+    editable(&segs, "deleted")?;
+    let mut f = Ftp::connect(con.addr, &con.user, &con.pass)?;
+    let r = f.dele(&segs);
+    f.quit();
+    if !r? {
+        return Err("The console refused to delete that file (or it wasn't there).".into());
+    }
+    Ok(())
 }
 
 /// A drive name as Xbox FTP servers show it at the root (Hdd1, Usb0, UsbMu0, Flash, Game…):

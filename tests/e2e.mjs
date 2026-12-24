@@ -101,6 +101,25 @@ if (want("password")) {
   await click("[data-action=extract-default]");
   await waitStatus(/Saved/);
   check("password zip extracted", fs.readFileSync(OUT + "/pw-2/a.txt", "utf8") === "hello\n" || fs.readFileSync(OUT + "/pw/a.txt", "utf8") === "hello\n", await status());
+  // a ZIP lists fine with the wrong password, so it is only found out while extracting
+  const wrongZip = async (name) => {
+    fs.copyFileSync(D + "/pw.zip", OUT + "/" + name + ".zip");
+    await drop([OUT + "/" + name + ".zip"]);
+    await p.waitForSelector("#pw", { timeout: 15000 }).catch(() => {});
+    await p.type("#pw", "nope"); await click("[data-pw] button[type=submit]");
+    await waitStatus(/files ·/);
+    await click("[data-action=extract-default]");
+    await p.waitForFunction(() => document.querySelector("#pw") && /didn't work/.test(document.querySelector(".dialog p")?.textContent || ""), { timeout: 15000 }).catch(() => {});
+  };
+  await wrongZip("pwretry");
+  await p.type("#pw", "secret"); await click("[data-pw] button[type=submit]");
+  await waitStatus(/Saved .*pwretry/);
+  check("zip extracts after a wrong password first", fs.existsSync(OUT + "/pwretry/a.txt") && /Saved/.test(await status()), await status());
+  await wrongZip("pwskip");
+  await click("[data-pw-cancel]");
+  await p.waitForFunction(() => !document.querySelector("#pw"), { timeout: 5000 }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 1500));
+  check("skipped password counted in the batch, nothing extracted", !fs.existsSync(OUT + "/pwskip") && (await p.evaluate(() => /pwskip[\s\S]*Failed/.test(document.querySelector(".hist")?.textContent || ""))), await status());
 }
 
 if (want("evil")) {

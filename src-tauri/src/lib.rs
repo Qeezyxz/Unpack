@@ -75,10 +75,48 @@ pub fn parse_args(args: &[String], cwd: &std::path::Path) -> Option<LaunchReques
 #[derive(Default)]
 struct PendingLaunch(Mutex<Vec<LaunchRequest>>);
 
+/// Files opened from Explorer (right-click, double-click, "Open with") were chosen by the user
+/// outside the page, exactly like a native drop, so they get the same session grant and the same
+/// refusals. Returns only the paths the page may open, plus the first refusal message. The paths
+/// must come from argv (`parse_args`), never from the page.
+pub fn grant_launches(
+    requests: Vec<LaunchRequest>,
+    grants: &safecopy::Grants,
+) -> (Vec<LaunchRequest>, Option<String>) {
+    let mut accepted = Vec::new();
+    let mut refused = None;
+    for req in requests {
+        let paths: Vec<&Path> = req.paths.iter().map(Path::new).collect();
+        let outcome = native_drop::process_native_drop(&paths, grants);
+        if outcome.accepted.is_empty() {
+            // Links are skipped without a reason; still say something.
+            refused = refused.or(outcome.refused).or_else(|| {
+                Some("Unpack can't open shortcuts or links to files. Open the real file.".into())
+            });
+            continue;
+        }
+        refused = refused.or(outcome.refused);
+        accepted.push(LaunchRequest {
+            action: req.action,
+            paths: outcome.accepted,
+        });
+    }
+    (accepted, refused)
+}
+
 /// The page calls this once it's ready; returns requests that arrived before that.
 #[tauri::command]
-fn take_launch_requests(pending: State<'_, PendingLaunch>) -> Vec<LaunchRequest> {
-    std::mem::take(&mut *pending.0.lock().unwrap())
+fn take_launch_requests(
+    app: AppHandle,
+    pending: State<'_, PendingLaunch>,
+    grants: State<'_, safecopy::Grants>,
+) -> Vec<LaunchRequest> {
+    let requests = std::mem::take(&mut *pending.0.lock().unwrap());
+    let (accepted, refused) = grant_launches(requests, &grants);
+    if let Some(msg) = refused {
+        let _ = app.emit("path-grant-refused", msg);
+    }
+    accepted
 }
 
 #[derive(Clone, Serialize)]
@@ -197,21 +235,7 @@ async fn extract_archive(
 ) -> Result<archive::ExtractResult, String> {
     let archive_path = grants.check(&path)?;
     // Dest must be a picked folder, or (Extract beside) the archive's own parent.
-    let dest_path = match grants.check(&dest) {
-        Ok(d) => d,
-        Err(e) => {
-            let parent = archive_path.parent().ok_or_else(|| e.clone())?;
-            let (Ok(d), Ok(p)) = (std::fs::canonicalize(&dest), std::fs::canonicalize(parent))
-            else {
-                return Err(e);
-            };
-            let d = safecopy::simplify(d);
-            if d != safecopy::simplify(p) {
-                return Err(e);
-            }
-            d
-        }
-    };
+    let dest_path = grants.check_dest_beside(&dest, std::slice::from_ref(&archive_path))?;
     let exe = seven_zip()?;
     let fat_dest = dest_path.clone();
     let (fat_exe, fat_arch, fat_pw) = (exe.clone(), archive_path.clone(), password.clone());
@@ -891,6 +915,10 @@ pub fn ftp_send_blocking(
 ) -> Result<ftp::SendResult, String> {
     let con = ftp_console(&a.host, a.port, &a.user, &a.pass)?;
     let (dest, contents_only) = ftp_dest_for(a, src)?;
+    // A GOD game is a small header file plus a "<name>.data" folder; the header alone won't start.
+    if a.kind == "god" && src.is_file() {
+        return Err("That's only the header file of a GOD game; its data is in the .data folder next to it. Use Add folder and pick the game's TitleID folder (8 letters and digits, like 4D5307E6) instead.".into());
+    }
     let _g = ftp_lock("Send to Xbox", "upload")?;
     ftp::send(
         &con,
@@ -1108,10 +1136,11 @@ async fn pick_path(
     let a = app.clone();
     let chosen: Vec<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
         let d = a.dialog().file().set_title(&title);
-        let v = if kind == "folder" {
-            d.blocking_pick_folder().map(|p| vec![p])
-        } else {
-            d.blocking_pick_files()
+        let v = match kind.as_str() {
+            "folder" => d.blocking_pick_folder().map(|p| vec![p]),
+            "folders" => d.blocking_pick_folders(),
+            "isos" => d.add_filter("Disc images", &["iso"]).blocking_pick_files(),
+            _ => d.blocking_pick_files(),
         };
         v.unwrap_or_default()
             .into_iter()
@@ -1254,6 +1283,12 @@ fn set_taskbar_progress(app: AppHandle, pct: Option<u64>) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct SaveFilter {
+    name: String,
+    extensions: Vec<String>,
+}
+
 #[tauri::command]
 async fn pick_save(
     app: AppHandle,
@@ -1261,11 +1296,16 @@ async fn pick_save(
     picked_store: State<'_, picked_folders::PickedFolders>,
     title: String,
     default_path: Option<String>,
+    filters: Option<Vec<SaveFilter>>,
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let a = app.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || {
         let mut d = a.dialog().file().set_title(&title);
+        for f in filters.unwrap_or_default() {
+            let ext: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
+            d = d.add_filter(&f.name, &ext);
+        }
         if let Some(p) = default_path {
             d = d.set_file_name(p);
         }
@@ -1329,9 +1369,13 @@ async fn iso_disc_status(
         .take(256)
         .map(|n| archive_display_name(&n))
         .collect();
-    tauri::async_runtime::spawn_blocking(move || discs::disc_status(&p, &q, &ex, dest.as_deref()))
-        .await
-        .map_err(|e| e.to_string())
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        discs::disc_status(&p, &q, &ex, dest.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    discs::grant_found_discs(&st, &grants);
+    Ok(st)
 }
 
 /// Just the file name of an archive path (never opened; used for name matching only).
@@ -1482,16 +1526,14 @@ fn preflight_local(
     grants: State<'_, safecopy::Grants>,
     dest: String,
     paths: Vec<String>,
-    list_cap: Option<u64>,
     auto_iso: Option<String>,
 ) -> Result<preflight::PreflightReport, String> {
-    let dest = grants.check(&dest)?;
-    let cap = list_cap.unwrap_or(64 << 20);
     let pbs: Vec<PathBuf> = paths
         .iter()
         .map(|p| grants.check(p))
         .collect::<Result<Vec<_>, _>>()?;
-    let need = preflight::estimate_local_need(&pbs).min(cap);
+    let dest = grants.check_dest_beside(&dest, &pbs)?;
+    let need = preflight::estimate_local_need(&pbs);
     let fat_blocks = preflight::fat_blocks(
         &dest,
         &pbs,
@@ -1679,21 +1721,7 @@ async fn ftp_mkdir(
     let con = ftp_console(&host, port, &user, &pass)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "new folder")?;
-        let segs = ftp::split_remote(&path)?;
-        if segs.len() < 2 {
-            return Err("Pick a folder inside a drive, not the drive root.".into());
-        }
-        if segs
-            .last()
-            .map(|s| s.eq_ignore_ascii_case("launch.ini"))
-            .unwrap_or(false)
-        {
-            return Err("launch.ini can't be created here.".into());
-        }
-        let mut f = ftp::Ftp::connect(con.addr, &con.user, &con.pass)?;
-        f.mkdirs(&segs, &mut std::collections::HashSet::new())?;
-        f.quit();
-        Ok(())
+        ftp::make_folder(&con, &path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1711,24 +1739,7 @@ async fn ftp_rename(
     let con = ftp_console(&host, port, &user, &pass)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "rename")?;
-        let (a, b) = (ftp::split_remote(&from)?, ftp::split_remote(&to)?);
-        if a.len() < 2 || b.len() < 2 {
-            return Err("Can't rename a drive root.".into());
-        }
-        for s in [&a, &b] {
-            if let Some(m) = ftp::protected_remote(s) {
-                return Err(m);
-            }
-        }
-        for s in [&a, &b] {
-            if s.iter().any(|x| x.eq_ignore_ascii_case("launch.ini")) {
-                return Err("launch.ini can't be renamed from here.".into());
-            }
-        }
-        let mut f = ftp::Ftp::connect(con.addr, &con.user, &con.pass)?;
-        f.rename(&a, &b)?;
-        f.quit();
-        Ok(())
+        ftp::rename_entry(&con, &from, &to)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1745,37 +1756,22 @@ async fn ftp_delete(
     let con = ftp_console(&host, port, &user, &pass)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "delete")?;
-        let segs = ftp::split_remote(&path)?;
-        if segs.len() < 2 {
-            return Err("Can't delete a drive root.".into());
-        }
-        if let Some(m) = ftp::protected_remote(&segs) {
-            return Err(m);
-        }
-        if segs.iter().any(|x| x.eq_ignore_ascii_case("launch.ini")) {
-            return Err("launch.ini can't be deleted from Unpack.".into());
-        }
-        let mut f = ftp::Ftp::connect(con.addr, &con.user, &con.pass)?;
-        if !f.dele(&segs)? {
-            return Err("The console refused to delete that file (or it wasn't there).".into());
-        }
-        f.quit();
-        Ok(())
+        ftp::delete_entry(&con, &path)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[derive(serde::Deserialize)]
-struct SavesBackupArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    drive: String,
-    profile: String,
-    title_id: String,
-    dest: String,
+pub struct SavesBackupArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub drive: String,
+    pub profile: String,
+    pub title_id: String,
+    pub dest: String,
 }
 
 #[tauri::command]
@@ -1788,7 +1784,7 @@ async fn saves_backup(
     let remote = saves::profile_save_remote(&args.drive, &args.profile, &args.title_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = ftp_lock("Send to Xbox", "save backup")?;
-        saves::backup_folder(&con, &remote, &dest, &mut |_, f| {
+        saves::backup_save(&con, &remote, &dest, &mut |_, f| {
             let _ = f;
         })
     })
@@ -1797,15 +1793,15 @@ async fn saves_backup(
 }
 
 #[derive(serde::Deserialize)]
-struct SavesRestoreArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    drive: String,
-    profile: String,
-    title_id: String,
-    src: String,
+pub struct SavesRestoreArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub drive: String,
+    pub profile: String,
+    pub title_id: String,
+    pub src: String,
 }
 
 #[tauri::command]
@@ -1860,12 +1856,12 @@ async fn saves_recover(consoles: Vec<SavesRecoverConsole>) -> Result<Vec<String>
 }
 
 #[derive(serde::Deserialize)]
-struct ScreenshotsListArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    drive: String,
+pub struct ScreenshotsListArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub drive: String,
 }
 
 #[tauri::command]
@@ -1881,13 +1877,13 @@ async fn screenshots_list(args: ScreenshotsListArgs) -> Result<Vec<saves::Screen
 }
 
 #[derive(serde::Deserialize)]
-struct ScreenshotsPullArgs {
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
-    shots: Vec<saves::ScreenshotFile>,
-    dest: String,
+pub struct ScreenshotsPullArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub shots: Vec<saves::ScreenshotFile>,
+    pub dest: String,
 }
 
 #[tauri::command]
@@ -2106,6 +2102,52 @@ fn discord_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn launch_paths_get_a_session_grant_for_their_folder_only() {
+        let t = crate::testutil::TmpDir::new("launch-grant");
+        let (picked, other) = (t.path().join("picked"), t.path().join("other"));
+        std::fs::create_dir_all(&picked).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let f = picked.join("game.zip");
+        std::fs::write(&f, b"zip").unwrap();
+        let g = safecopy::Grants::default();
+        assert!(g.check(f.to_str().unwrap()).is_err());
+        let req = parse_args(
+            &["--extract-here".into(), f.display().to_string()],
+            t.path(),
+        )
+        .unwrap();
+        let (ok, refused) = grant_launches(vec![req.clone()], &g);
+        assert_eq!(ok, vec![req]);
+        assert!(refused.is_none());
+        assert!(g.check(f.to_str().unwrap()).is_ok());
+        assert!(g.check(picked.to_str().unwrap()).is_ok());
+        assert!(g.check(other.to_str().unwrap()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_refuses_system_folders_and_links() {
+        let t = crate::testutil::TmpDir::new("launch-refuse");
+        let real = t.path().join("real.zip");
+        let link = t.path().join("link.zip");
+        std::fs::write(&real, b"zip").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for p in ["/etc/hosts".to_string(), link.display().to_string()] {
+            let g = safecopy::Grants::default();
+            let (ok, refused) = grant_launches(
+                vec![LaunchRequest {
+                    action: "open".into(),
+                    paths: vec![p.clone()],
+                }],
+                &g,
+            );
+            assert!(ok.is_empty(), "{p}");
+            assert!(refused.is_some(), "{p}");
+            assert!(g.check(&p).is_err(), "{p}");
+        }
+    }
 
     #[test]
     fn archive_list_and_read_require_grants() {

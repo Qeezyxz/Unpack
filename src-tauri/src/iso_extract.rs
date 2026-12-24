@@ -30,6 +30,10 @@ pub struct ExtractResult {
     pub kept: usize,
     /// Set when the TitleID is not in the game list.
     pub warning: Option<String>,
+    /// Files saved under another name because an earlier disc has a different one: (name on the
+    /// disc, name in the folder).
+    #[serde(skip)]
+    renamed: Vec<(PathBuf, PathBuf)>,
 }
 
 /// How a later disc is laid over an existing game folder.
@@ -56,6 +60,20 @@ struct PlannedFile {
     size: u64,
 }
 
+/// Folders that hold nothing: no planned file creates them, but a game may expect them.
+fn collect_empty_dirs(dir: &DirectoryTable, prefix: &Path, out: &mut Vec<PathBuf>) {
+    for e in &dir.entries {
+        if let Some(sub) = &e.subdirectory {
+            let rel = prefix.join(crate::archive::safe_segment(&e.name));
+            if sub.entries.is_empty() {
+                out.push(rel);
+            } else {
+                collect_empty_dirs(sub, &rel, out);
+            }
+        }
+    }
+}
+
 fn collect_files(dir: &DirectoryTable, prefix: &Path, out: &mut Vec<PlannedFile>) {
     for e in &dir.entries {
         let name = crate::archive::safe_segment(&e.name);
@@ -65,7 +83,7 @@ fn collect_files(dir: &DirectoryTable, prefix: &Path, out: &mut Vec<PlannedFile>
         let rel = prefix.join(&name);
         if let Some(sub) = &e.subdirectory {
             collect_files(sub, &rel, out);
-        } else if e.size > 0 {
+        } else {
             out.push(PlannedFile {
                 rel,
                 sector: e.sector,
@@ -134,7 +152,10 @@ fn verify_content_vs_iso(
     sector_size: u64,
     root: &Path,
     planned: &[PlannedFile],
+    renamed: &[(PathBuf, PathBuf)],
     exact: bool,
+    progress: &mut dyn FnMut(u32, &str),
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     if exact {
         verify_tree(root, planned)?;
@@ -142,11 +163,16 @@ fn verify_content_vs_iso(
     let mut iso = File::open(iso_path).map_err(|e| format!("Cannot open ISO: {e}"))?;
     let mut buf_a = vec![0u8; 1 << 16];
     let mut buf_b = vec![0u8; 1 << 16];
+    let total = planned.iter().map(|p| p.size).sum::<u64>().max(1);
+    let mut done = 0u64;
+    let mut last_emit = std::time::Instant::now();
     for p in planned {
         let pos = root_offset + (p.sector as u64) * sector_size;
         iso.seek(SeekFrom::Start(pos))
             .map_err(|e| format!("Seek ISO: {e}"))?;
-        let mut file = File::open(root.join(&p.rel)).map_err(|e| e.to_string())?;
+        // A file that differed from an earlier disc's copy was saved under another name.
+        let at = renamed.iter().find(|(a, _)| *a == p.rel).map_or(&p.rel, |(_, b)| b);
+        let mut file = File::open(root.join(at)).map_err(|e| format!("{}: {e}", at.display()))?;
         let mut left = p.size;
         while left > 0 {
             let n = (left as usize).min(buf_a.len());
@@ -161,6 +187,17 @@ fn verify_content_vs_iso(
                 ));
             }
             left -= n as u64;
+            done += n as u64;
+            if last_emit.elapsed().as_millis() >= 200 {
+                last_emit = std::time::Instant::now();
+                if cancelled() {
+                    return Err(ERR_CANCELLED.into());
+                }
+                progress(
+                    (done.saturating_mul(100) / total) as u32,
+                    &format!("Comparing with the ISO: {}", p.rel.display()),
+                );
+            }
         }
     }
     Ok(())
@@ -260,9 +297,18 @@ fn extract_inner(
     let _guard = TmpGuard(tmp.clone());
     fs::create_dir_all(&tmp).map_err(ioerr("Cannot create temp folder"))?;
 
-    let total = planned.len().max(1) as u64;
+    let mut empty_dirs = Vec::new();
+    collect_empty_dirs(&source.directory_table, Path::new(""), &mut empty_dirs);
+    for rel in &empty_dirs {
+        fs::create_dir_all(tmp.join(rel)).map_err(ioerr("Cannot create folder"))?;
+    }
+    // Progress goes by bytes: one huge file is most of many games.
+    let total = need.max(1);
     let mut wrote_bytes = 0u64;
-    for (i, p) in planned.iter().enumerate() {
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut src = File::open(iso_path).map_err(ioerr("Cannot open ISO"))?;
+    for p in &planned {
         if jobs.is_cancelled(job_id) {
             return Err(ERR_CANCELLED.into());
         }
@@ -271,7 +317,6 @@ fn extract_inner(
             fs::create_dir_all(parent).map_err(ioerr("Cannot create folder"))?;
         }
         let pos = root_offset + (p.sector as u64) * sector_size;
-        let mut src = File::open(iso_path).map_err(ioerr("Cannot open ISO"))?;
         src.seek(SeekFrom::Start(pos))
             .map_err(ioerr("Seek failed"))?;
         let mut dest = File::options()
@@ -280,7 +325,6 @@ fn extract_inner(
             .open(&out_path)
             .map_err(ioerr("Cannot create file"))?;
         let mut left = p.size;
-        let mut buf = vec![0u8; 1024 * 1024];
         while left > 0 {
             if jobs.is_cancelled(job_id) {
                 return Err(ERR_CANCELLED.into());
@@ -295,10 +339,12 @@ fn extract_inner(
             dest.write_all(&buf[..n]).map_err(ioerr("Write failed"))?;
             left -= n as u64;
             wrote_bytes += n as u64;
+            if last_emit.is_none_or(|t| t.elapsed().as_millis() >= 120) {
+                last_emit = Some(std::time::Instant::now());
+                let pct = (wrote_bytes.saturating_mul(100) / total) as u32;
+                progress(pct.min(99), &p.rel.display().to_string());
+            }
         }
-        dest.sync_all().ok();
-        let pct = (((i as u64 + 1) * 100) / total) as u32;
-        progress(pct.min(99), &p.rel.display().to_string());
     }
     if fs::metadata(iso_path).map(|m| m.len()).ok() != Some(iso_len) {
         return Err("The ISO changed while it was being extracted. Try again.".into());
@@ -399,6 +445,7 @@ fn extract_inner(
         merged: merge.is_some(),
         kept,
         warning,
+        renamed,
     })
 }
 
@@ -751,15 +798,21 @@ pub fn extract_registered(
     let sector_size = source.volume_descriptor.sector_size.max(SECTOR_SIZE);
     let mut planned = Vec::new();
     collect_files(&source.directory_table, Path::new(""), &mut planned);
-    verify_content_vs_iso(
+    match verify_content_vs_iso(
         &path,
         root_offset,
         sector_size,
         Path::new(&r.output),
         &planned,
+        &r.renamed,
         !r.merged,
-    )
-    .map_err(|e| format!("{e}. The ISO was kept."))?;
+        progress,
+        &|| jobs.is_cancelled(job_id),
+    ) {
+        Err(e) if e == ERR_CANCELLED => return keep("ISO kept: cancelled.", out),
+        Err(e) => return Err(format!("{e}. The ISO was kept.")),
+        Ok(()) => {}
+    }
     if jobs.is_cancelled(job_id) {
         return keep("ISO kept: cancelled.", out);
     }
@@ -787,6 +840,10 @@ pub fn extract_registered(
                 );
             }
         }
+    }
+    // The game must really be on the drive, not in Windows' write cache, before its source goes.
+    if let Err(e) = crate::archive::sync_tree(Path::new(&r.output)) {
+        return keep(&format!("ISO kept: couldn't make sure the game is fully written ({e})."), out);
     }
     match fs::remove_file(&path) {
         Ok(()) => {
@@ -1309,6 +1366,97 @@ pub mod tests {
             extract_registered(&reg(&two), true, &Jobs::default(), "d2", &mut |_, _| {}).unwrap();
         assert!(r.merged && !r.iso_deleted && two.exists());
         assert!(r.kept_reason.unwrap().contains("default.xex"));
+    }
+
+    /// Image whose root table holds exactly `entries` (name, size, attributes); every file's data is
+    /// `size` bytes of its index. Tables may span sectors; nothing is written past a full one.
+    fn image_with(entries: &[(String, u32, u8)]) -> Vec<u8> {
+        let mut table: Vec<u8> = vec![];
+        let xex = minimal_xex(0x4156_0817);
+        let mut at = 60u32;
+        let mut data: Vec<(u32, Vec<u8>)> = vec![];
+        for (i, (name, size, attr)) in entries.iter().enumerate() {
+            let body = if name == "default.xex" { xex.clone() } else { vec![i as u8; *size as usize] };
+            let len = entry_len(name.as_bytes());
+            let used = table.len() % SECTOR_SIZE as usize;
+            if used + len > SECTOR_SIZE as usize {
+                table.resize(table.len() + SECTOR_SIZE as usize - used, 0xff);
+            }
+            let start = table.len();
+            table.resize(start + len, 0xff);
+            write_entry(&mut table, start, 0, at, body.len() as u32, *attr, name.as_bytes());
+            at += (body.len() as u64).div_ceil(SECTOR_SIZE).max(1) as u32;
+            data.push((at - (body.len() as u64).div_ceil(SECTOR_SIZE).max(1) as u32, body));
+        }
+        let size = (table.len() as u64).div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+        table.resize(size as usize, 0xff);
+        let mut img = vec![0u8; (at as u64 * SECTOR_SIZE) as usize];
+        let desc = (0x20 * SECTOR_SIZE) as usize;
+        img[desc..desc + 20].copy_from_slice(b"MICROSOFT*XBOX*MEDIA");
+        img[desc + 20..desc + 24].copy_from_slice(&33u32.to_le_bytes());
+        img[desc + 24..desc + 28].copy_from_slice(&(size as u32).to_le_bytes());
+        let t = 33 * SECTOR_SIZE as usize;
+        img[t..t + table.len()].copy_from_slice(&table);
+        for (s, b) in data {
+            let o = (s as u64 * SECTOR_SIZE) as usize;
+            img[o..o + b.len()].copy_from_slice(&b);
+        }
+        img
+    }
+
+    /// An empty file or folder on the disc used to end the listing: every file after it was
+    /// missing from the extracted game, and GOD cut the image short.
+    #[test]
+    fn empty_entries_do_not_hide_the_files_after_them() {
+        let d = tmp("xex-empty");
+        let e = |n: &str, s, a| (n.to_string(), s, a);
+        let img = image_with(&[e("default.xex", 1, 0x20), e("empty.txt", 0, 0x20), e("saves", 0, 0x10), e("logs", 0, 0x10), e("big.bin", 9000, 0x20)]);
+        let full = img.len() as u64;
+        let iso = d.join("g.iso");
+        fs::write(&iso, img).unwrap();
+        let info = iso_info(&iso).unwrap();
+        assert!(info.data_size > full - SECTOR_SIZE, "data_size {} of {full}", info.data_size);
+        let r = extract_named(&iso, &d, Some("G"), &Jobs::default(), "e", &mut |_, _| {}).unwrap();
+        let g = Path::new(&r.output);
+        assert_eq!(fs::metadata(g.join("empty.txt")).unwrap().len(), 0);
+        assert_eq!(fs::read(g.join("big.bin")).unwrap(), vec![4u8; 9000]);
+        assert!(g.join("saves").is_dir() && g.join("logs").is_dir());
+        assert_eq!(r.files, 3);
+    }
+
+    /// A directory sector filled to the last byte has no end marker; its successor was read twice.
+    #[test]
+    fn full_directory_sector_is_not_read_twice() {
+        // default.xex: 28 bytes; 2020 left = 101 entries of 20 bytes.
+        let mut v = vec![("default.xex".to_string(), 1, 0x20u8)];
+        v.extend((0..150).map(|i| (format!("f{i:05}"), 1u32, 0x20u8)));
+        assert_eq!((SECTOR_SIZE as usize - entry_len(b"default.xex")) % entry_len(b"f00000"), 0);
+        let r = iso::IsoReader::read(Cursor::new(image_with(&v))).unwrap();
+        let mut files = vec![];
+        collect_files(&r.directory_table, Path::new(""), &mut files);
+        assert_eq!(files.len(), 151);
+    }
+
+    /// Delete-ISO with a disc whose file was saved as "name (Disc N)": the copy is compared under
+    /// its new name, instead of failing the whole job with "Content mismatch".
+    #[test]
+    fn merged_disc_with_a_renamed_file_passes_the_delete_check() {
+        let d = tmp("xex-renamed");
+        let ext = d.join("archive");
+        fs::create_dir_all(&ext).unwrap();
+        let one = xex_disc(&ext, "Ren (Disc 1).iso", 1, 1, &[("pad.bin", b"ONE")]);
+        // no default.xex of its own, so nothing is "kept" and deleting is allowed
+        let two = ext.join("Ren (Disc 2).iso");
+        make_iso_files(&two, 0, 0, (1, 1), &[("pad.bin", b"TWO")]);
+        let reg = |p: &Path| {
+            let t = god::register_extracted(&[p.display().to_string()], &ext, true).remove(0);
+            god::seal_tokens(std::slice::from_ref(&t));
+            t
+        };
+        extract_registered(&reg(&one), false, &Jobs::default(), "r1", &mut |_, _| {}).unwrap();
+        let r = extract_registered(&reg(&two), true, &Jobs::default(), "r2", &mut |_, _| {}).unwrap();
+        assert!(r.merged && r.iso_deleted && !two.exists(), "{:?}", r.kept_reason);
+        assert_eq!(fs::read(Path::new(&r.output).join("pad (Disc 2).bin")).unwrap(), b"TWO");
     }
 
     #[test]

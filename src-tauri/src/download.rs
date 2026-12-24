@@ -19,6 +19,14 @@ const UA: &str = "Unpack/1.0 (Xbox 360 hobbyist; user-initiated download)";
 /// Default max download size (20 GiB). Override via DownloadOpts / settings.
 pub const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(60 * 60); // 1 hour
+/// A big file on a slow line may take longer than that, as long as it averages this many bytes/s.
+const SLOWEST: u64 = 128 * 1024;
+
+/// Time allowed for one download: an hour, or longer when the size is known and needs it (24 h max).
+fn time_limit(total: Option<u64>) -> Duration {
+    Duration::from_secs(total.unwrap_or(0) / SLOWEST)
+        .clamp(OVERALL_TIMEOUT, Duration::from_secs(24 * 60 * 60))
+}
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const META_SUFFIX: &str = ".meta";
 
@@ -283,10 +291,11 @@ pub fn resolve_direct(url: &str) -> Result<String, String> {
         if host_matches(&u, "drive.google.com") || host_matches(&u, "docs.google.com") {
             if let Some(id) = google_id(u.as_str()) {
                 u = parse_url(&format!(
-                    "https://drive.google.com/uc?export=download&id={id}"
+                    // confirm=t skips the "can't scan this file for viruses" page Google shows for big files.
+                    "https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t"
                 ))?;
                 assert_safe_url(&u)?;
-                continue;
+                break;
             }
         }
         if host_matches(&u, "dropbox.com")
@@ -353,26 +362,34 @@ fn google_id(u: &str) -> Option<String> {
     None
 }
 
+/// The download link on a MediaFire page: the `<a>` marked as the download button, else any `<a>`
+/// that goes to one of MediaFire's download servers. Works on whole tags, never on a byte window
+/// (which could cut a multi-byte character in half and crash).
 fn mediafire_href(html: &str) -> Option<String> {
-    for marker in [
-        "id=\"downloadButton\"",
-        "aria-label=\"Download file\"",
-        "download.mediafire.com",
-    ] {
-        if let Some(i) = html.find(marker) {
-            let window = &html[i.saturating_sub(200)..html.len().min(i + 800)];
-            if let Some(h) = href_in(window) {
-                if let Ok(u) = parse_url(&h) {
-                    if host_matches(&u, "mediafire.com")
-                        || host_matches(&u, "download.mediafire.com")
-                    {
-                        return Some(h);
-                    }
-                }
-            }
-        }
-    }
-    None
+    let link = |tag: &str| -> Option<(String, Url)> {
+        let h = href_in(tag)?.replace("&amp;", "&");
+        let u = parse_url(&h).ok()?;
+        host_matches(&u, "mediafire.com").then_some((h, u))
+    };
+    let tags: Vec<&str> = html
+        .match_indices("<a")
+        .filter(|(i, _)| html[i + 2..].starts_with(|c: char| c.is_ascii_whitespace()))
+        .map(|(i, _)| {
+            let t = &html[i..];
+            &t[..t.find('>').unwrap_or(t.len())]
+        })
+        .collect();
+    let is_button =
+        |t: &str| t.contains("id=\"downloadButton\"") || t.contains("aria-label=\"Download file\"");
+    tags.iter()
+        .filter(|t| is_button(t))
+        .find_map(|t| link(t))
+        .or_else(|| {
+            tags.iter().filter_map(|t| link(t)).find(|(_, u)| {
+                u.host_str().is_some_and(|h| h.starts_with("download"))
+            })
+        })
+        .map(|(h, _)| h)
 }
 
 fn href_in(s: &str) -> Option<String> {
@@ -408,7 +425,8 @@ fn filename_from(url: &str, cd: Option<&str>) -> String {
 }
 
 fn content_disposition_filename(cd: &str) -> Option<String> {
-    // filename*=UTF-8''...
+    // filename*=UTF-8''... wins over the plain filename= wherever it stands (RFC 6266).
+    let mut plain = None;
     let mut i = 0;
     let b = cd.as_bytes();
     while i < b.len() {
@@ -432,7 +450,9 @@ fn content_disposition_filename(cd: &str) -> Option<String> {
                     }
                     i += 1;
                 }
-                let v = cd[vstart..i].replace("\\\"", "\"").replace("\\\\", "\\");
+                // A trailing backslash moves past the end; never slice there.
+                i = i.min(b.len());
+                let v = cd.get(vstart..i).unwrap_or("").replace("\\\"", "\"").replace("\\\\", "\\");
                 if i < b.len() {
                     i += 1;
                 }
@@ -451,15 +471,15 @@ fn content_disposition_filename(cd: &str) -> Option<String> {
                         return Some(name);
                     }
                 }
-            } else if key == "filename" && !val.is_empty() {
-                return Some(val);
+            } else if key == "filename" && !val.is_empty() && plain.is_none() {
+                plain = Some(val);
             }
         }
         if i < b.len() && b[i] == b';' {
             i += 1;
         }
     }
-    None
+    plain
 }
 
 fn percent_decode(s: &str) -> String {
@@ -544,6 +564,7 @@ pub fn sanitize_name(n: &str) -> String {
         .chars()
         .map(|c| {
             if is_bidi_control(c)
+                || c.is_control()
                 || matches!(
                     c,
                     '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
@@ -566,7 +587,16 @@ pub fn sanitize_name(n: &str) -> String {
     if is_windows_reserved_stem(first) {
         n = format!("_{n}");
     }
-    n.chars().take(180).collect()
+    if n.chars().count() <= 180 {
+        return n;
+    }
+    // Keep the extension when shortening: without it Unpack couldn't tell what the file is.
+    let (stem, ext) = match n.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() && e.chars().count() <= 10 => (s, format!(".{e}")),
+        _ => (n.as_str(), String::new()),
+    };
+    let cut: String = stem.chars().take(180 - ext.chars().count()).collect();
+    format!("{}{ext}", cut.trim_end_matches([' ', '.']))
 }
 
 fn unique_path(dir: &Path, name: &str) -> PathBuf {
@@ -1016,6 +1046,7 @@ pub fn download_with(
         }
     }
     let mut got = have;
+    let limit = time_limit(total_hint);
     let mut buf = vec![0u8; 1 << 16];
     let mut last_progress = Instant::now();
     progress(
@@ -1031,9 +1062,9 @@ pub fn download_with(
             let _ = out.sync_all();
             return Err(crate::archive::ERR_CANCELLED.into());
         }
-        if started_at.elapsed() > OVERALL_TIMEOUT {
+        if started_at.elapsed() > limit {
             let _ = out.sync_all();
-            return Err("Download timed out (overall limit).".into());
+            return Err("The download took too long and was stopped. Try again to continue where it stopped.".into());
         }
         if last_progress.elapsed() > IDLE_TIMEOUT {
             let _ = out.sync_all();
@@ -1051,7 +1082,7 @@ pub fn download_with(
         };
         if let Err(e) = out.write_all(&buf[..n]) {
             let _ = out.sync_all();
-            if e.raw_os_error() == Some(28) || format!("{e}").contains("No space") {
+            if e.kind() == std::io::ErrorKind::StorageFull {
                 clear_partial(&partial);
                 return Err("Disk full — partial download removed.".into());
             }
@@ -1196,6 +1227,43 @@ pub fn list_archives(root: &Path) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn mediafire_page_with_accents_and_other_links() {
+        // Multi-byte text right around the button used to land a slice inside a character.
+        let pad = "é".repeat(301);
+        for lead in ["", "x"] {
+            let html = format!(
+                "{lead}{pad}<a href=\"https://www.mediafire.com/upgrade\">Más</a><a class=\"input popsok\" aria-label=\"Download file\" href=\"https://download123.mediafire.com/{}/f.zip?a=1&amp;b=2\" id=\"downloadButton\">{pad}{pad}{pad}",
+                "k".repeat(250)
+            );
+            let h = mediafire_href(&html).unwrap();
+            assert!(h.starts_with("https://download123.") && h.ends_with("a=1&b=2"), "{h}");
+        }
+        let js = "<a id=\"downloadButton\" href=\"javascript:void(0)\">x</a><a href=\"https://download9.mediafire.com/a.zip\">y</a>";
+        assert_eq!(mediafire_href(js).unwrap(), "https://download9.mediafire.com/a.zip");
+        assert!(mediafire_href("<a id=\"downloadButton\" href=\"https://evil.example/a.zip\">").is_none());
+    }
+
+    #[test]
+    fn odd_file_names_from_servers() {
+        assert_eq!(content_disposition_filename("attachment; filename=\"abc\\"), Some("abc\\".into()));
+        assert_eq!(
+            content_disposition_filename("attachment; filename=\"a.zip\"; filename*=UTF-8''caf%C3%A9.zip"),
+            Some("café.zip".into())
+        );
+        assert_eq!(sanitize_name("a\nb\u{7}.zip"), "a_b_.zip");
+        let n = sanitize_name(&format!("{}.zip", "a".repeat(300)));
+        assert!(n.ends_with("a.zip") && n.chars().count() == 180, "{n}");
+    }
+
+    #[test]
+    fn big_downloads_get_more_than_an_hour() {
+        assert_eq!(time_limit(None), OVERALL_TIMEOUT);
+        assert_eq!(time_limit(Some(1000)), OVERALL_TIMEOUT);
+        assert!(time_limit(Some(8 << 30)) > Duration::from_secs(10 * 3600));
+        assert_eq!(time_limit(Some(u64::MAX)), Duration::from_secs(24 * 3600));
+    }
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;

@@ -22,7 +22,10 @@ pub fn help_for(raw: &str) -> ErrorHelp {
         && (lower.contains("refused") || lower.contains("connect") || lower.contains("timed out"))
     {
         "Check the console IP, make sure FTP is on in Aurora/XeXMenu/DashLaunch, and that this PC is on the same Wi‑Fi or LAN."
-    } else if lower.contains("password") || lower.contains("530") || lower.contains("login") {
+    } else if lower.contains("ftp") && lower.contains("password")
+        || lower.contains("530")
+        || lower.contains("login")
+    {
         "Default FTP login is usually xboxftp / xboxftp. If you changed it in DashLaunch, use that user and password."
     } else if lower.contains("already talking to the console")
         || lower.contains("ftp allows one connection")
@@ -53,6 +56,14 @@ mod tests {
     fn fat32_gets_a_hint() {
         let h = help_for("FAT32 limit: file is 5 GB");
         assert!(h.hint.contains("4 GB"));
+    }
+
+    #[test]
+    fn archive_passwords_do_not_get_the_console_login_hint() {
+        assert!(help_for("game.7z: That password didn't work.").hint.is_empty());
+        assert!(help_for("Passwords containing a double quote can't be passed to 7-Zip.").hint.is_empty());
+        assert!(help_for("The FTP server refused the user name or password.").hint.contains("FTP"));
+        assert!(help_for("530 Login incorrect").hint.contains("xboxftp"));
     }
 
     #[test]

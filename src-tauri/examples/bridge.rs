@@ -29,6 +29,13 @@ fn main() {
     let events: Arc<Mutex<Vec<Value>>> = Default::default();
     let jobs = Jobs::default();
     let exe = archive::find_7za().expect("7za");
+    // tiny_http can queue a new connection behind a worker that another open connection still holds, and
+    // then a page load or the event poll hangs. Any later connection gets the queue moving again.
+    let nudge = format!("127.0.0.1:{port}");
+    std::thread::spawn(move || loop {
+        let _ = std::net::TcpStream::connect(&nudge);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
     eprintln!("bridge on http://127.0.0.1:{port}");
     for mut req in server.incoming_requests() {
         let url = req.url().to_string();
@@ -62,12 +69,13 @@ fn main() {
                             .map(|b| json!(b)),
                     },
                     "cancel_job" => Ok(json!(jobs.cancel(&s("id")))),
-                    "extract_archive" => match (
-                        GRANTS.check(a["path"].as_str().unwrap_or("")),
-                        GRANTS.check(a["dest"].as_str().unwrap_or("")),
-                    ) {
-                        (Err(e), _) | (_, Err(e)) => Err(e),
-                        (Ok(ap), Ok(dp)) => {
+                    "extract_archive" => match GRANTS.check(&s("path")).and_then(|ap| {
+                        GRANTS
+                            .check_dest_beside(&s("dest"), std::slice::from_ref(&ap))
+                            .map(|dp| (ap, dp))
+                    }) {
+                        Err(e) => Err(e),
+                        Ok((ap, dp)) => {
                         let id = s("id");
                         jobs.register(&id);
                         let opts = ExtractOptions {
@@ -142,7 +150,7 @@ fn main() {
 }
 
 static DISCORD: Mutex<Vec<Value>> = Mutex::new(Vec::new());
-static LAUNCH: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static LAUNCH: Mutex<Vec<unpack_lib::LaunchRequest>> = Mutex::new(Vec::new());
 // Same path-grant gate as the app (Overseer R5 L2). The page's pickers are faked by the test shim,
 // which calls __test_grant with what it "picked".
 static GRANTS: std::sync::LazyLock<unpack_lib::safecopy::Grants> =
@@ -154,21 +162,14 @@ static PICKED: std::sync::LazyLock<std::sync::Mutex<unpack_lib::picked_folders::
     });
 static LAST_SCAN: std::sync::LazyLock<unpack_lib::picked_folders::LastScannedRoots> =
     std::sync::LazyLock::new(unpack_lib::picked_folders::LastScannedRoots::default);
-static DROP_LISTENER_READY: Mutex<bool> = Mutex::new(false);
-static DROP_QUEUE: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+static DROPS: std::sync::LazyLock<unpack_lib::native_drop::DropDelivery> =
+    std::sync::LazyLock::new(unpack_lib::native_drop::DropDelivery::default);
 
-fn queue_or_emit_drop(events: &Arc<Mutex<Vec<Value>>>, accepted: Vec<String>) {
-    if accepted.is_empty() {
-        return;
-    }
-    if *DROP_LISTENER_READY.lock().unwrap() {
-        events
-            .lock()
-            .unwrap()
-            .push(json!({"event":"native-drop-accepted","payload": accepted}));
-    } else {
-        DROP_QUEUE.lock().unwrap().push(accepted);
-    }
+fn push_drop(events: &Arc<Mutex<Vec<Value>>>, batch: Vec<String>) {
+    events
+        .lock()
+        .unwrap()
+        .push(json!({"event":"native-drop-accepted","payload": batch}));
 }
 // Same as the app's setup: built-in menus from UNPACK_TEST_MENUS (fixtures) or resources/menus.
 static BUILTIN: std::sync::LazyLock<unpack_lib::mods::BuiltinSet> =
@@ -192,7 +193,17 @@ fn extra(
     events: &Arc<Mutex<Vec<Value>>>,
 ) -> Result<Value, String> {
     match cmd {
-        "take_launch_requests" => Ok(Value::Array(std::mem::take(&mut *LAUNCH.lock().unwrap()))),
+        "take_launch_requests" => {
+            let requests = std::mem::take(&mut *LAUNCH.lock().unwrap());
+            let (accepted, refused) = unpack_lib::grant_launches(requests, &GRANTS);
+            if let Some(msg) = refused {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(json!({"event":"path-grant-refused","payload": msg}));
+            }
+            Ok(serde_json::to_value(accepted).unwrap())
+        }
         // test hook: simulate a second launch forwarding its arguments
         "__push_launch" => {
             let args: Vec<String> = a["args"]
@@ -202,10 +213,7 @@ fn extra(
                 .map(|v| v.as_str().unwrap().to_string())
                 .collect();
             if let Some(r) = unpack_lib::parse_args(&args, std::path::Path::new("/")) {
-                LAUNCH
-                    .lock()
-                    .unwrap()
-                    .push(json!({"action": r.action, "paths": r.paths}));
+                LAUNCH.lock().unwrap().push(r);
                 events
                     .lock()
                     .unwrap()
@@ -261,7 +269,7 @@ fn extra(
                 .iter()
                 .map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n).to_string())
                 .collect();
-            Ok(serde_json::to_value(unpack_lib::discs::disc_status(
+            let st = unpack_lib::discs::disc_status(
                 &p,
                 &q,
                 &ex,
@@ -269,8 +277,9 @@ fn extra(
                     .as_str()
                     .and_then(|d| GRANTS.check(d).ok())
                     .as_deref(),
-            ))
-            .unwrap())
+            );
+            unpack_lib::discs::grant_found_discs(&st, &GRANTS);
+            Ok(serde_json::to_value(st).unwrap())
         }
         "iso_companions" => {
             let p = GRANTS.check(a["path"].as_str().unwrap_or(""))?;
@@ -330,6 +339,7 @@ fn extra(
         }
         "__discord_calls" => Ok(Value::Array(DISCORD.lock().unwrap().clone())),
         "iso_to_god" => {
+            let path = GRANTS.check(a["path"].as_str().unwrap_or(""))?;
             let id = a["id"].as_str().unwrap().to_string();
             jobs.register(&id);
             let mut cb = |p: u32, f: &str| {
@@ -337,7 +347,6 @@ fn extra(
                     json!({"event":"job-progress","payload":{"id": id, "percent": p, "file": f}}),
                 );
             };
-            let path = PathBuf::from(a["path"].as_str().unwrap());
             // Same rule as the app (lib.rs iso_to_god): dest must be a folder the user picked.
             let dest = match GRANTS.check(a["dest"].as_str().unwrap_or("")) {
                 Ok(d) => d,
@@ -358,6 +367,7 @@ fn extra(
             r.map(|v| serde_json::to_value(v).unwrap())
         }
         "iso_to_xex" => {
+            let path = GRANTS.check(a["path"].as_str().unwrap_or(""))?;
             let id = a["id"].as_str().unwrap().to_string();
             jobs.register(&id);
             let mut cb = |p: u32, f: &str| {
@@ -365,7 +375,6 @@ fn extra(
                     json!({"event":"job-progress","payload":{"id": id, "percent": p, "file": f}}),
                 );
             };
-            let path = PathBuf::from(a["path"].as_str().unwrap());
             let dest = match GRANTS.check(a["dest"].as_str().unwrap_or("")) {
                 Ok(d) => d,
                 Err(e) => {
@@ -452,13 +461,14 @@ fn extra(
             if let Some(msg) = outcome.refused {
                 events.lock().unwrap().push(json!({"event":"path-grant-refused","payload": msg}));
             }
-            queue_or_emit_drop(events, outcome.accepted);
+            if let Some(batch) = DROPS.accept(outcome.accepted) {
+                push_drop(events, batch);
+            }
             Ok(json!(true))
         }
         "drop_listener_ready" => {
-            *DROP_LISTENER_READY.lock().unwrap() = true;
-            for batch in DROP_QUEUE.lock().unwrap().drain(..) {
-                queue_or_emit_drop(events, batch);
+            for batch in DROPS.mark_ready() {
+                push_drop(events, batch);
             }
             Ok(json!(null))
         }
@@ -618,41 +628,45 @@ fn extra(
             unpack_lib::ftp_list_blocking(con, a["path"].as_str().unwrap_or("/").to_string())
                 .map(|v| json!(v))
         }
+        "ftp_mkdir" | "ftp_rename" | "ftp_delete" => {
+            let con = unpack_lib::ftp_console(
+                a["host"].as_str().unwrap_or(""),
+                a["port"].as_u64().unwrap_or(21) as u16,
+                a["user"].as_str().unwrap_or(""),
+                a["pass"].as_str().unwrap_or(""),
+            )?;
+            let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+            match cmd {
+                "ftp_mkdir" => unpack_lib::ftp::make_folder(&con, &s("path")),
+                "ftp_rename" => unpack_lib::ftp::rename_entry(&con, &s("from"), &s("to")),
+                _ => unpack_lib::ftp::delete_entry(&con, &s("path")),
+            }
+            .map(|_| json!(null))
+        }
         "ftp_dest" => {
             let args: unpack_lib::FtpSendArgs =
                 serde_json::from_value(a["args"].clone()).map_err(|e| e.to_string())?;
             unpack_lib::ftp_dest_for(&args, std::path::Path::new(&args.src))
                 .map(|(d, c)| json!({"path": unpack_lib::ftp::join_remote(&d), "contents_only": c}))
         }
+        // Same argument structs as the app, so a wrong shape from the page fails here too.
         "saves_backup" => {
-            let dest = GRANTS.check(a["dest"].as_str().unwrap_or(""))?;
-            let con = unpack_lib::ftp_console(
-                a["host"].as_str().unwrap_or(""),
-                a["port"].as_u64().unwrap_or(21) as u16,
-                a["user"].as_str().unwrap_or(""),
-                a["pass"].as_str().unwrap_or(""),
-            )?;
-            let remote = unpack_lib::saves::profile_save_remote(
-                a["drive"].as_str().unwrap_or("Hdd1"),
-                a["profile"].as_str().unwrap_or(""),
-                a["title_id"].as_str().unwrap_or(""),
-            )?;
-            unpack_lib::saves::backup_folder(&con, &remote, &dest, &mut |_, _| {})
+            let k: unpack_lib::SavesBackupArgs =
+                serde_json::from_value(a["args"].clone()).map_err(|e| e.to_string())?;
+            let dest = GRANTS.check(&k.dest)?;
+            let con = unpack_lib::ftp_console(&k.host, k.port, &k.user, &k.pass)?;
+            let remote =
+                unpack_lib::saves::profile_save_remote(&k.drive, &k.profile, &k.title_id)?;
+            unpack_lib::saves::backup_save(&con, &remote, &dest, &mut |_, _| {})
                 .map(|v| serde_json::to_value(v).unwrap())
         }
         "saves_restore" => {
-            let src = GRANTS.check(a["src"].as_str().unwrap_or(""))?;
-            let con = unpack_lib::ftp_console(
-                a["host"].as_str().unwrap_or(""),
-                a["port"].as_u64().unwrap_or(21) as u16,
-                a["user"].as_str().unwrap_or(""),
-                a["pass"].as_str().unwrap_or(""),
-            )?;
-            let remote = unpack_lib::saves::profile_save_remote(
-                a["drive"].as_str().unwrap_or("Hdd1"),
-                a["profile"].as_str().unwrap_or(""),
-                a["title_id"].as_str().unwrap_or(""),
-            )?;
+            let k: unpack_lib::SavesRestoreArgs =
+                serde_json::from_value(a["args"].clone()).map_err(|e| e.to_string())?;
+            let src = GRANTS.check(&k.src)?;
+            let con = unpack_lib::ftp_console(&k.host, k.port, &k.user, &k.pass)?;
+            let remote =
+                unpack_lib::saves::profile_save_remote(&k.drive, &k.profile, &k.title_id)?;
             unpack_lib::saves::restore_folder(&con, &remote, &src, &mut |_, _| {})
                 .map(|v| serde_json::to_value(v).unwrap())
         }
@@ -674,27 +688,18 @@ fn extra(
             Ok(json!(out))
         }
         "screenshots_list" => {
-            let con = unpack_lib::ftp_console(
-                a["host"].as_str().unwrap_or(""),
-                a["port"].as_u64().unwrap_or(21) as u16,
-                a["user"].as_str().unwrap_or(""),
-                a["pass"].as_str().unwrap_or(""),
-            )?;
-            let drive = a["drive"].as_str().unwrap_or("Hdd1").to_string();
-            unpack_lib::saves::list_screenshots(&con, &drive)
+            let k: unpack_lib::ScreenshotsListArgs =
+                serde_json::from_value(a["args"].clone()).map_err(|e| e.to_string())?;
+            let con = unpack_lib::ftp_console(&k.host, k.port, &k.user, &k.pass)?;
+            unpack_lib::saves::list_screenshots(&con, &k.drive)
                 .map(|v| serde_json::to_value(v).unwrap())
         }
         "screenshots_pull" => {
-            let dest = GRANTS.check(a["dest"].as_str().unwrap_or(""))?;
-            let shots: Vec<unpack_lib::saves::ScreenshotFile> =
-                serde_json::from_value(a["shots"].clone()).map_err(|e| e.to_string())?;
-            let con = unpack_lib::ftp_console(
-                a["host"].as_str().unwrap_or(""),
-                a["port"].as_u64().unwrap_or(21) as u16,
-                a["user"].as_str().unwrap_or(""),
-                a["pass"].as_str().unwrap_or(""),
-            )?;
-            unpack_lib::saves::pull_screenshots(&con, &shots, &dest, &mut |_, _| {})
+            let k: unpack_lib::ScreenshotsPullArgs =
+                serde_json::from_value(a["args"].clone()).map_err(|e| e.to_string())?;
+            let dest = GRANTS.check(&k.dest)?;
+            let con = unpack_lib::ftp_console(&k.host, k.port, &k.user, &k.pass)?;
+            unpack_lib::saves::pull_screenshots(&con, &k.shots, &dest, &mut |_, _| {})
                 .map(|v| serde_json::to_value(v).unwrap())
         }
         "ftp_send" => {
@@ -822,7 +827,6 @@ fn extra(
         ))
         .unwrap()),
         "preflight_local" => {
-            let dest = GRANTS.check(a["dest"].as_str().unwrap_or(""))?;
             let paths: Vec<PathBuf> = a["paths"]
                 .as_array()
                 .map(|v| {
@@ -833,6 +837,7 @@ fn extra(
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let dest = GRANTS.check_dest_beside(a["dest"].as_str().unwrap_or(""), &paths)?;
             let need = unpack_lib::preflight::estimate_local_need(&paths);
             Ok(
                 serde_json::to_value(unpack_lib::preflight::check_local_dest(

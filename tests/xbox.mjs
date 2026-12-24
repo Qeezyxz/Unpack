@@ -262,6 +262,14 @@ await p.evaluate(() => { const v = JSON.parse(localStorage.getItem("unpack.xboxD
 await p.evaluate(() => { const e = document.querySelector("[data-xb-defdrive]"); e.value = "Usb0"; e.dispatchEvent(new Event("change", { bubbles: true })); }); await wait(200);
 const stored = await p.evaluate(() => JSON.parse(localStorage.getItem("unpack.xboxDrives") || "{}"));
 check("drives: stored keys need a valid IP and port 1–65535", !("1.1.1.1:99999" in stored) && !("1.1.1.1:0" in stored) && !("1.1.1.300:21" in stored) && stored[`127.0.0.1:${FTP_PORT}`] === "Usb0" && stored[`127.0.0.1:${P3}`] === "Usb1" && stored["10.0.0.7:21"] === "Usb1" && !("10.0.0.07:021" in stored), JSON.stringify(stored));
+// Added by hand: an extracted game goes to Games, a folder of loose DLC doesn't.
+for (const [dir, want] of [[LIB + "/GTAV", "xex"], [LIB + "/4D5307E6", "god"], [LIB + "/4D5307E6/00000002", "custom"]]) {
+  const n = (await sends()).length;
+  await p.evaluate((d) => { window.__TEST.folder = d; }, dir);
+  await click("[data-xb-folder]"); await until(async () => (await sends()).length === n + 1);
+  const kind = await p.evaluate(() => [...document.querySelectorAll("[data-xb-kind]")].at(-1).value);
+  check(`folder type for ${path.basename(dir)}`, kind === want, kind);
+}
 srv3.kill();
 check("no page errors", errors.length === 0, errors.join(" | "));
 check("no external requests", external.length === 0, external.join(" "));

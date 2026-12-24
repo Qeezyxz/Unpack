@@ -740,6 +740,43 @@ fn changed_files_are_kept_on_uninstall() {
     );
 }
 
+/// The user already had the very same file: Unpack skips it, and uninstalling must not delete it.
+#[test]
+fn users_own_identical_file_survives_uninstall() {
+    let _e = env();
+    let h = Http::start();
+    let body = dummy_xex("own");
+    let url = h.put("/own.xex", body.clone());
+    let mut e = plugin_entry("own", "1", &url, &body);
+    e["files"][0]["install"].as_object_mut().unwrap().remove("dashlaunch");
+    let l = load(&manifest(vec![e], 1));
+    let d = tmp("own");
+    let c = ctx(&d.join("store"));
+    let usb = d.join("usb");
+    std::fs::create_dir_all(usb.join("Plugins")).unwrap();
+    std::fs::write(usb.join("Plugins/own.xex"), &body).unwrap();
+    let f = crate::ftp::tests::fake(true, true);
+    {
+        let mut g = f.fs.lock().unwrap();
+        g.dirs.insert("/Hdd1/Plugins".into());
+        // Same size, different bytes: over FTP only the size can be compared.
+        g.files.insert("/Hdd1/Plugins/own.xex".into(), vec![1; body.len()]);
+    }
+    let console = Target::Console {
+        con: crate::ftp::tests::con(f.port),
+        drive: "Hdd1".into(),
+    };
+    for t in [local(&usb), console] {
+        let opts = InstallOpts { accept_warnings: true, ..Default::default() };
+        install(&c, &l, "own", &t, &opts, &mut |_, _| {}, &|| false).unwrap();
+        let u = uninstall(&c, Some(&l), "own", &t, false).unwrap();
+        assert_eq!(u.removed, 0);
+        assert!(u.kept[0].contains("before the install"), "{:?}", u.kept);
+    }
+    assert_eq!(std::fs::read(usb.join("Plugins/own.xex")).unwrap(), body);
+    assert!(f.fs.lock().unwrap().files.contains_key("/Hdd1/Plugins/own.xex"));
+}
+
 #[test]
 fn existing_different_file_is_never_overwritten() {
     let _e = env();

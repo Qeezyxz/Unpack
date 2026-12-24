@@ -9,6 +9,8 @@ const fileInput = Object.assign(document.createElement("input"), {
   className: "sr-only",
   accept: ".zip,.rar,.7z,.tar,.tgz,.gz,.bz2,.xz,application/zip,application/x-7z-compressed,application/vnd.rar,application/x-rar-compressed",
 });
+fileInput.tabIndex = -1; // opened by the buttons; not a tab stop of its own
+fileInput.setAttribute("aria-hidden", "true");
 document.body.appendChild(fileInput);
 
 let jobs = [];
@@ -77,12 +79,14 @@ function toast(msg) {
   if (!el) {
     el = document.createElement("div");
     el.className = "toast";
+    el.setAttribute("role", "status");
     document.body.appendChild(el);
   }
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove("show"), 2600);
+  // Long messages (a path, a reason) stay up long enough to read.
+  toast._t = setTimeout(() => el.classList.remove("show"), Math.min(9000, Math.max(2600, String(msg).length * 60)));
 }
 
 // Dismissable notices (queued so two at startup do not overlap).
@@ -645,9 +649,15 @@ function godStatusText(g) {
 
 function paintJob(job) {
   const sel = (attr) => document.querySelectorAll(`[${attr}="${CSS.escape(job.id)}"]`);
-  sel("data-job-bar").forEach((el) => { el.style.width = (job.progress || 0) + "%"; });
+  sel("data-job-bar").forEach((el) => {
+    el.style.width = (job.progress || 0) + "%";
+    const bar = el.parentElement;
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-label", "Progress" + (job.name ? ": " + job.name : ""));
+    bar.setAttribute("aria-valuenow", String(Math.round(job.progress || 0)));
+  });
   sel("data-job-status").forEach((el) => {
-    el.textContent = el.dataset.statusKind === "god" ? godStatusText(job) : job.error || job.status || "";
+    el.textContent = el.dataset.statusKind === "god" ? godStatusText(job) : el.dataset.statusKind === "plain" ? job.status || "" : job.error || job.status || "";
   });
 }
 
@@ -934,7 +944,12 @@ async function extractNative(job, opts = {}) {
     const code = N.errCode(err);
     if (code === "PASSWORD_REQUIRED" || code === "WRONG_PASSWORD") {
       off();
-      if (await askPasswordNative(job, code === "WRONG_PASSWORD" || !!job.password)) return extractNative(job, { ...opts, dest });
+      const pw = await askPasswordNative(job, code === "WRONG_PASSWORD" || !!job.password);
+      if (pw) {
+        job.phase = "ready"; // still "saving" from this try, which would make the next one return at once
+        return extractNative(job, { ...opts, dest });
+      }
+      onJobDone?.(job, layout, opts);
       return;
     }
     job.progress = 0;
@@ -1125,6 +1140,7 @@ const SUMMARY_ART = `<svg viewBox="0 0 64 64" width="56" height="56" aria-hidden
 
 // ---- Library: games found in the library folders, with DLC/TU counts and Copy to USB ----
 let libraryView = null; // { loading, games, copying: {path: {...}} }
+const libCopies = {}; // Copy to USB by game path; kept while the Library is closed, so a running copy stays visible
 function tileColor(tid) {
   let h = 0;
   for (const c of tid) h = (h * 31 + c.charCodeAt(0)) % 360;
@@ -1271,6 +1287,7 @@ function closeLibrary() {
   cancelLibraryScan();
   libCoverRun += 1;
   libraryView = null;
+  unhideXbox();
   render();
 }
 function libraryIndex(libs, maxAgeSecs, scanId) {
@@ -1284,6 +1301,7 @@ async function openLibrary(forceFresh = false) {
   if (N.IS_DESKTOP) await refreshLibraryGrants();
   if (forceFresh && N.IS_DESKTOP) N.invoke("library_cover_reset").catch(() => {}); // Refresh retries covers that failed before
   const scanId = uid();
+  for (const [path, c] of Object.entries(libCopies)) if (c.done || c.error) delete libCopies[path];
   libraryView = {
     loading: true,
     scanId,
@@ -1292,7 +1310,7 @@ async function openLibrary(forceFresh = false) {
     allGames: [],
     stale: false,
     scannedAt: 0,
-    copying: {},
+    copying: libCopies,
     q: N.settings.libQuery,
     sort: N.settings.libSort,
     filterKind: N.settings.libFilterKind,
@@ -1326,6 +1344,7 @@ async function openLibrary(forceFresh = false) {
   });
   try {
     const idx = await Promise.race([libraryIndex(libs, maxAge, scanId), timeout]);
+    if (libraryView?.scanId !== scanId) return; // closed or scanned again meanwhile
     libraryView.allGames = idx.games || [];
     libraryView.stale = !!idx.stale;
     libraryView.scannedAt = idx.scanned_at || 0;
@@ -1341,7 +1360,10 @@ async function openLibrary(forceFresh = false) {
     const cancelled = N.errCode(e) === "CANCELLED";
     if (libraryView?.scanId === scanId) toast(timedOut ? LIB_TIMED_OUT : cancelled ? "Library scan cancelled." : String(e));
     // After Cancel or the timeout, don't start an uncancellable full scan as a fallback.
-    if (!timedOut && !cancelled && libraryView?.scanId === scanId) libraryView.allGames = await N.invoke("library_scan", { libraries: libs }).catch(() => []);
+    if (!timedOut && !cancelled && libraryView?.scanId === scanId) {
+      const games = await N.invoke("library_scan", { libraries: libs }).catch(() => []);
+      if (libraryView?.scanId === scanId) libraryView.allGames = games;
+    }
   } finally {
     clearTimeout(timer);
     offProgress();
@@ -1373,7 +1395,8 @@ function renderLibrary() {
         ${L.stale ? `<span class="pill warn-text" title="Showing a fresh scan — cached index was older than an hour">Stale index</span>` : ""}
       </div>`;
   const body = L.loading ? `<div class="preview-empty"><span class="spin">◌</span> ${escapeHtml(L.scanMessage || "Looking in your library folders…")}${L.scanId ? ` <button class="btn btn-quiet btn-sm" data-lib-cancel type="button">Cancel</button>` : ""}</div>`
-    : `${libBar}${!L.games.length ? `<div class="preview-empty lib-empty">${EMPTY_LIB_ART}<div><strong>No games found yet</strong><br>Add the folder with your GOD games (or a USB drive's Content folder) in Settings → Game library folders.</div></div>`
+    : `${libBar}${!L.games.length && L.allGames.length ? `<div class="preview-empty lib-empty" data-lib-nomatch><div><strong>No games match</strong><br>${L.allGames.length} game${L.allGames.length === 1 ? " is" : "s are"} hidden by the search or filter.</div><button class="btn btn-secondary btn-sm" data-lib-clear type="button">Show all games</button></div>`
+    : !L.games.length ? `<div class="preview-empty lib-empty">${EMPTY_LIB_ART}<div><strong>No games found yet</strong><br>Add the folder with your GOD games (or a USB drive's Content folder) in Settings → Game library folders.</div></div>`
     : `<div class="lib-grid">${L.games.map((g, i) => { const c = L.copying[g.path]; return `<div class="lib-card" data-lib-path="${escapeHtml(g.path)}">
         ${gameTile(g, L.covers?.[g.path])}
         <div class="lib-info"><strong title="${escapeHtml(g.path)}">${escapeHtml(g.name)}</strong>
@@ -1381,19 +1404,23 @@ function renderLibrary() {
           <span>${escapeHtml(g.title_id)} · ${g.size_approx ? "about " : ""}${formatBytes(g.game_size)} · <span class="pill">${escapeHtml(libraryKindLabel(g.kind))}</span></span>
           <span><span class="pill">${g.dlc_count} DLC</span> ${g.dlc_count ? formatBytes(g.dlc_size) : ""} ${g.tu_count ? `<span class="pill">${g.tu_count} TU</span>` : ""}</span>
           ${c ? `<div class="qbar"><div data-job-bar="${escapeHtml(c.id)}" class="qbar-fill"></div></div><span class="${c.error ? "danger" : ""}" data-job-status="${escapeHtml(c.id)}">${escapeHtml(c.error || c.status)}</span>` : ""}
-          <div class="actions"><button class="btn btn-quiet btn-sm" data-lib-show="${i}" type="button" title="Show this game's folder in Explorer">Show</button><button class="btn btn-secondary btn-sm" data-lib-usb="${i}" type="button" title="Copy the game with its DLC and title updates to a USB drive's Content folder" ${c && !c.done && !c.error ? "disabled" : ""}>${icon("out")} Copy to USB…</button>${N.IS_DESKTOP ? `<button class="btn btn-secondary btn-sm" data-lib-xbox="${i}" type="button" title="Send this game to your Xbox over WiFi / LAN (FTP)">${SV(16, 16, ICONS.xbox)} Send to Xbox</button>` : ""}</div>
+          <div class="actions">${c && !c.done && !c.error ? `<button class="btn btn-quiet btn-sm" data-lib-copy-cancel="${i}" type="button" aria-label="Cancel copy: ${escapeHtml(g.name)}">Cancel copy</button>` : ""}<button class="btn btn-quiet btn-sm" data-lib-show="${i}" type="button" aria-label="Show ${escapeHtml(g.name)} in Explorer" title="Show this game's folder in Explorer">Show</button><button class="btn btn-secondary btn-sm" data-lib-usb="${i}" type="button" aria-label="Copy to USB: ${escapeHtml(g.name)}" title="Copy the game with its DLC and title updates to a USB drive's Content folder" ${c && !c.done && !c.error ? "disabled" : ""}>${icon("out")} Copy to USB…</button>${N.IS_DESKTOP ? `<button class="btn btn-secondary btn-sm" data-lib-xbox="${i}" type="button" aria-label="Send to Xbox: ${escapeHtml(g.name)}" title="Send this game to your Xbox over WiFi / LAN (FTP)">${SV(16, 16, ICONS.xbox)} Send to Xbox</button>` : ""}</div>
         </div></div>`; }).join("")}</div>`}`;
   return `<div class="overlay" data-lib-overlay><div class="dialog dialog-xl" data-library role="dialog" aria-modal="true" aria-labelledby="lib-h">
-    <h3 id="lib-h">${icon("disc")} Library <span class="meta meta-h">${L.games.length ? L.games.length + " game" + (L.games.length === 1 ? "" : "s") : ""}</span></h3>
+    <h3 id="lib-h">${icon("disc")} Library <span class="meta meta-h">${L.allGames.length ? (L.games.length < L.allGames.length ? L.games.length + " of " : "") + L.allGames.length + " game" + (L.allGames.length === 1 ? "" : "s") : ""}</span></h3>
+    <div class="dlg-body">
     ${body}
+    </div>
     <div class="actions actions-end-mt"><button class="btn btn-secondary" data-lib-refresh type="button" title="Scan the library folders again">Refresh</button><button class="btn btn-primary" data-lib-close type="button">Done</button></div>
   </div></div>`;
 }
 async function copyGameToUsb(g) {
   const target = await N.pickFolder("Pick the USB drive (its top folder). The game goes into Content\\0000000000000000.");
   if (!target) return;
+  const running = libCopies[g.path];
+  if (running && !running.done && !running.error) return;
   const c = { id: uid(), progress: 0, status: "Checking space…", error: "", done: false };
-  libraryView.copying[g.path] = c;
+  libCopies[g.path] = c;
   render();
   const off = N.onJobProgress(c.id, (p) => { c.progress = p.percent; c.status = `Copying ${p.percent}% · ${p.file}`; paintJob(c); });
   try {
@@ -1403,8 +1430,13 @@ async function copyGameToUsb(g) {
     addHistory({ name: g.name, source: g.path, output: r.dest, result: "created", label: "Copied to USB" });
     notifyDone("Unpack — copied to USB", g.name);
   } catch (err) {
-    c.error = friendlyError(err);
-    showError(`${g.name}: ${c.error}`);
+    if (N.errCode(err) === "CANCELLED") {
+      c.progress = 0; c.done = true;
+      c.status = "Cancelled. Files already copied are kept, so copying again continues from there.";
+    } else {
+      c.error = friendlyError(err);
+      showError(`${g.name}: ${c.error}`);
+    }
   } finally { off(); render(); }
 }
 function bindFolderConfirm() {
@@ -1427,9 +1459,11 @@ function bindLibrary() {
   root.querySelector("[data-lib-q]")?.addEventListener("input", (e) => { libraryView.q = e.target.value; N.settings.libQuery = e.target.value; libraryView.games = filterLibraryGames(libraryView.allGames); const pos = e.target.selectionStart; render(); const n = app.querySelector("[data-lib-q]"); n?.focus(); n?.setSelectionRange(pos, pos); });
   root.querySelector("[data-lib-sort]")?.addEventListener("change", (e) => { libraryView.sort = e.target.value; N.settings.libSort = e.target.value; libraryView.games = filterLibraryGames(libraryView.allGames); render(); });
   root.querySelector("[data-lib-filter]")?.addEventListener("change", (e) => { libraryView.filterKind = e.target.value; N.settings.libFilterKind = e.target.value; libraryView.games = filterLibraryGames(libraryView.allGames); render(); });
+  root.querySelector("[data-lib-clear]")?.addEventListener("click", () => { libraryView.q = N.settings.libQuery = ""; libraryView.filterKind = N.settings.libFilterKind = "all"; libraryView.games = filterLibraryGames(libraryView.allGames); render(); });
   app.querySelector("[data-lib-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
   root.querySelectorAll("[data-lib-show]").forEach((b) => b.addEventListener("click", () => { const g = libraryView.games[+b.dataset.libShow]; window.__TAURI__.opener?.revealItemInDir(g.path).catch((e) => toast(String(e))); }));
   root.querySelectorAll("[data-lib-usb]").forEach((b) => b.addEventListener("click", () => copyGameToUsb(libraryView.games[+b.dataset.libUsb])));
+  root.querySelectorAll("[data-lib-copy-cancel]").forEach((b) => b.addEventListener("click", () => { const c = libCopies[libraryView.games[+b.dataset.libCopyCancel]?.path]; if (c) N.invoke("cancel_job", { id: c.id }).catch(() => {}); }));
   root.querySelectorAll("[data-lib-xbox]").forEach((b) => b.addEventListener("click", () => sendGameToXbox(libraryView.games[+b.dataset.libXbox])));
 }
 
@@ -1452,6 +1486,13 @@ function openXbox() {
   startXboxLockPoll();
   if (xboxView.con.host && !xboxView.entries) xboxBrowse("/");
 }
+function closeXbox() {
+  if (xboxView.sends.some((s) => s.running)) { toast("A send is still running. Cancel it first."); return; }
+  xboxView = null;
+  render();
+}
+/** "From Library…" / "From Mod Menus…" hide Send to Xbox; closing that window brings it back. */
+function unhideXbox() { if (xboxView?.hidden) xboxView.hidden = false; }
 async function xboxBrowse(path) {
   const X = xboxView;
   if (!X.con.host.trim()) { X.error = "Enter the console's IP first (Aurora shows it on the main screen)."; render(); return; }
@@ -1507,7 +1548,12 @@ async function xboxPick(folder) {
       const [r] = await N.invoke("mod_identify", { paths: [p] });
       const info = r?.Ok;
       if (info?.kind === "stfs" && info.title_id) { tid = info.title_id; kind = info.content_type === "00000002" ? "dlc" : info.content_type === "000B0000" ? "tu" : info.content_type === "00007000" ? "god" : "custom"; }
-      else if (info?.kind === "folder" && info.title_id) { kind = "xex"; tid = info.title_id; }
+      else if (info?.kind === "folder") {
+        // default.xex inside = extracted game (Games folder); a <TitleID> folder = GOD game with its DLC / TU.
+        tid = info.title_id || "";
+        if (info.label === "Extracted game or app") kind = "xex";
+        else if (tid && N.baseName(p).toUpperCase() === tid) kind = "god";
+      }
       else if (info?.kind === "xex") kind = "plugins";
     } catch {}
     xboxQueue({ src: p, name: N.baseName(p), kind, tid });
@@ -1559,7 +1605,7 @@ function renderXbox() {
   const crumbs = ["/", ...X.path.split("/").filter(Boolean)];
   const browser = X.entries === null ? `<div class="preview-empty lib-empty">${XBOX_ART}<div><strong>Connect to your console</strong><br>Turn on the FTP server in Aurora (or run XeXMenu / DashLaunch), enter the IP shown on the console and press Connect. Default login: xboxftp / xboxftp.</div></div>`
     : `<div class="xb-crumbs">${crumbs.map((s, k) => `<button class="chip" data-xb-crumb="${k}" type="button">${escapeHtml(k ? s : "Console")}</button>`).join("<span class=meta>›</span>")}</div>
-      <ul class="xb-list">${X.entries.length ? X.entries.map((e, k) => `<li>${e.is_dir ? `<button class="xb-dir" data-xb-open="${k}" type="button">${icon("folder")} ${escapeHtml(e.name)}</button>` : `<span class="xb-file">${icon("file")} ${escapeHtml(e.name)}</span><span class="meta">${formatBytes(e.size)}</span>`}${X.path !== "/" ? `<button class="btn btn-quiet btn-sm" data-xb-ren="${k}" type="button" title="Rename">Ren</button><button class="btn btn-quiet btn-sm" data-xb-del="${k}" type="button" title="Delete">Del</button>` : ""}</li>`).join("") : `<li class="meta">Empty folder</li>`}</ul>`;
+      <ul class="xb-list" data-scroll="${escapeHtml(X.path)}">${X.entries.length ? X.entries.map((e, k) => `<li>${e.is_dir ? `<button class="xb-dir" data-xb-open="${k}" type="button">${icon("folder")} ${escapeHtml(e.name)}</button>` : `<span class="xb-file">${icon("file")} ${escapeHtml(e.name)}</span><span class="meta xb-size">${formatBytes(e.size)}</span>`}${X.path !== "/" ? `<button class="btn btn-quiet btn-sm" data-xb-ren="${k}" type="button" aria-label="Rename ${escapeHtml(e.name)}">Rename</button><button class="btn btn-quiet btn-sm" data-xb-del="${k}" type="button" aria-label="Delete ${escapeHtml(e.name)}">Delete</button>` : ""}</li>`).join("") : `<li class="meta">Empty folder</li>`}</ul>`;
   const sends = X.sends.map((s, i) => { const last = N.settings.xboxLastDest[s.kind]; const lock = s.running ? "disabled" : ""; return `<div class="xb-send" data-xb-item="${i}">
       <div class="xb-send-head"><strong title="${escapeHtml(s.src)}">${escapeHtml(s.name)}</strong>
         <select data-xb-kind="${i}" ${lock} aria-label="Type">${Object.entries(XBOX_KINDS).map(([k, v]) => `<option value="${k}" ${s.kind === k ? "selected" : ""}>${escapeHtml(v)}</option>`).join("")}</select>
@@ -1579,14 +1625,15 @@ function renderXbox() {
     </div>`; }).join("");
   return `<div class="overlay" data-xb-overlay><div class="dialog dialog-xl" data-xbox role="dialog" aria-modal="true" aria-labelledby="xb-h">
     <h3 id="xb-h">${SV(18, 18, ICONS.xbox)} Send to Xbox <span class="meta meta-h">FTP over WiFi / LAN</span></h3>
+    <div class="dlg-body">
     <div class="xb-con">
-      ${X.consoles.length ? `<select data-xb-saved aria-label="Saved consoles"><option value="">Saved consoles…</option>${X.consoles.map((k, j) => `<option value="${j}">${escapeHtml(k.name)} · ${escapeHtml(k.host)}</option>`).join("")}</select>` : ""}
-      <input data-xb-f="name" value="${escapeHtml(c.name)}" class="inp-w8" placeholder="Name" aria-label="Console name"/>
-      <input data-xb-f="host" value="${escapeHtml(c.host)}" class="inp-w13" placeholder="Console IP, e.g. 192.168.1.50" aria-label="Console IP"/>
-      <input data-xb-f="port" value="${escapeHtml(String(c.port))}" class="inp-w4" aria-label="Port" inputmode="numeric"/>
-      <input data-xb-f="user" autocomplete="off" value="${escapeHtml(c.user)}" class="inp-w7" aria-label="FTP user"/>
-      <input data-xb-f="pass" type="password" autocomplete="off" value="${escapeHtml(c.pass)}" class="inp-w7" aria-label="FTP password"/>
-      <label class="meta" title="Use 2 transfers at once if the console's FTP server allows a second connection (falls back to 1 automatically)"><input type="checkbox" data-xb-parallel ${c.parallel ? "checked" : ""}/> 2 at once</label>
+      ${X.consoles.length ? `<label>Saved consoles<select data-xb-saved aria-label="Saved consoles"><option value="">Pick one…</option>${X.consoles.map((k, j) => `<option value="${j}">${escapeHtml(k.name)} · ${escapeHtml(k.host)}</option>`).join("")}</select></label>` : ""}
+      <label>Name<input data-xb-f="name" value="${escapeHtml(c.name)}" class="inp-w8" placeholder="Name" aria-label="Console name"/></label>
+      <label>Console IP<input data-xb-f="host" value="${escapeHtml(c.host)}" class="inp-w13" placeholder="e.g. 192.168.1.50" aria-label="Console IP"/></label>
+      <label>Port<input data-xb-f="port" value="${escapeHtml(String(c.port))}" class="inp-w4" aria-label="Port" inputmode="numeric"/></label>
+      <label>User<input data-xb-f="user" autocomplete="off" value="${escapeHtml(c.user)}" class="inp-w7" aria-label="FTP user"/></label>
+      <label>Password<input data-xb-f="pass" type="password" autocomplete="off" value="${escapeHtml(c.pass)}" class="inp-w7" aria-label="FTP password"/></label>
+      <label class="meta xb-check" title="Use 2 transfers at once if the console's FTP server allows a second connection (falls back to 1 automatically)"><input type="checkbox" data-xb-parallel ${c.parallel ? "checked" : ""}/> 2 at once</label>
       <button class="btn btn-primary btn-sm" data-xb-connect type="button" ${X.busy ? "disabled" : ""} title="Log in and list the console's drives">${X.busy ? `<span class="spin">◌</span>` : ""} Connect / Test</button>
       <button class="btn btn-secondary btn-sm" data-xb-save type="button">Save console</button>
       <button class="btn btn-quiet btn-sm" data-xb-lan type="button" title="Scan your LAN for FTP (opt-in)">Discover LAN</button>
@@ -1602,6 +1649,7 @@ function renderXbox() {
         <button class="btn btn-quiet btn-sm" data-xb-save-back type="button" title="Download save from console to your PC">Backup save</button>
         <button class="btn btn-quiet btn-sm" data-xb-save-restore type="button" title="Upload save to console (backs up existing files first)">Restore save</button>
         <button class="btn btn-quiet btn-sm" data-xb-shots type="button" title="Aurora screenshot gallery">Screenshots</button></div>` : ""}</section>
+    </div>
     </div>
     <div class="actions actions-end-mt"><button class="btn btn-primary" data-xb-close type="button">Done</button></div>
   </div></div>${X.shots || X.shotsBusy ? `<div class="overlay" data-xb-shots-overlay><div class="dialog dialog-lg" data-xb-shots role="dialog" aria-modal="true">
@@ -1627,12 +1675,12 @@ async function xboxSavePickMeta() {
 async function xboxBackupSave() {
   const X = xboxView, meta = await xboxSavePickMeta();
   if (!meta) return;
-  const dest = await N.pickFolder("Save backup into this folder on your PC");
+  const dest = await N.pickFolder("Save the backup in this folder (a new dated folder is made inside it)");
   if (!dest) return;
   X.status = "Backing up save from console…"; render();
   try {
-    const r = await N.invoke("saves_backup", { ...xboxCon(), ...meta, dest });
-    toast(`Backed up ${r.files} file${r.files === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.dest}`);
+    const r = await N.invoke("saves_backup", { args: { ...xboxCon(), ...meta, dest } });
+    toast(`Backed up ${r.files} file${r.files === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.dest}${r.folders_skipped ? `. ${r.folders_skipped} folder${r.folders_skipped === 1 ? " was" : "s were"} not copied` : ""}`);
     X.status = "";
   } catch (err) { showError(xboxError(err)); X.status = ""; }
   render();
@@ -1640,12 +1688,12 @@ async function xboxBackupSave() {
 async function xboxRestoreSave() {
   const X = xboxView, meta = await xboxSavePickMeta();
   if (!meta) return;
-  const src = await N.pickFolder("Pick the folder that contains the save files to restore");
+  const src = await N.pickFolder("Pick the dated backup folder that holds the save files to restore");
   if (!src) return;
-  if (!confirm("Restore uploads these files to the console. Any existing save files there are moved into a .unpack-save-backup folder on the console first, then sizes are verified. Continue?")) return;
+  if (!await confirm("Restore uploads these files to the console. Any existing save files there are moved into a .unpack-save-backup folder on the console first, then sizes are verified. Continue?")) return;
   X.status = "Restoring save to console…"; render();
   try {
-    const r = await N.invoke("saves_restore", { ...xboxCon(), ...meta, src });
+    const r = await N.invoke("saves_restore", { args: { ...xboxCon(), ...meta, src } });
     for (const msg of r.recovered || []) showMigrationNotice(msg);
     const extra = r.backed_up ? ` ${r.backed_up} existing file${r.backed_up === 1 ? "" : "s"} backed up on console (${r.backup_remote}).` : "";
     toast(`Restored ${r.uploaded} file${r.uploaded === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.remote}.${extra}`);
@@ -1659,7 +1707,7 @@ async function xboxOpenScreenshots() {
   if (!drive || X.entries === null) { toast("Connect to the console first."); return; }
   X.shotsBusy = true; X.shots = { drive, list: [], thumbs: {} }; render();
   try {
-    const list = await N.invoke("screenshots_list", { ...xboxCon(), drive });
+    const list = await N.invoke("screenshots_list", { args: { ...xboxCon(), drive } });
     X.shots = { drive, list, thumbs: {} };
     if (!list.length) toast("No screenshots found in Aurora folders on this drive.");
   } catch (err) { X.shots = null; showError(xboxError(err)); }
@@ -1672,7 +1720,7 @@ async function xboxPullScreenshots() {
   if (!dest) return;
   X.shotsBusy = true; render();
   try {
-    const r = await N.invoke("screenshots_pull", { ...xboxCon(), shots: X.shots.list, dest });
+    const r = await N.invoke("screenshots_pull", { args: { ...xboxCon(), shots: X.shots.list, dest } });
     toast(`Saved ${r.files} screenshot${r.files === 1 ? "" : "s"} (${formatBytes(r.bytes)}) → ${r.dest}`);
     // Thumbnails come from the exact bytes Rust saved (a taken name is saved as name-2.png),
     // so a renamed copy never shows the old file (R21 L3).
@@ -1685,7 +1733,7 @@ function bindXbox() {
   const root = app.querySelector("[data-xbox]");
   if (!root) return;
   const X = xboxView;
-  const close = () => { if (X.sends.some((s) => s.running)) { toast("A send is still running. Cancel it first."); return; } xboxView = null; render(); };
+  const close = closeXbox;
   root.querySelector("[data-xb-close]")?.addEventListener("click", close);
   app.querySelector("[data-xb-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
   root.querySelectorAll("[data-xb-f]").forEach((el) => el.addEventListener("input", () => { X.con[el.dataset.xbF] = el.value; }));
@@ -1733,12 +1781,12 @@ function bindXbox() {
   root.querySelector("[data-xb-lan]")?.addEventListener("click", async () => {
     X.status = "Scanning LAN…"; render();
     try {
-      const found = await N.invoke("lan_discover", { host: X.con.host || null, port: X.con.port || 21 });
+      const found = await N.invoke("lan_discover", { host: X.con.host || null, port: Number(X.con.port) || 21 });
       if (!found.length) { toast("No FTP servers found on this LAN."); X.status = ""; render(); return; }
       const hit = found[0];
       X.con.host = hit.host;
       if (hit.port) X.con.port = hit.port;
-      toast(`Found ${hit.host}:${hit.port || 21}`);
+      toast(found.length > 1 ? `Found ${found.length} FTP servers (${found.map((f) => f.host).join(", ")}). Trying ${hit.host}; if that isn't the console, type the right IP.` : `Found ${hit.host}:${hit.port || 21}`);
       xboxBrowse("/");
     } catch (err) { toast(String(err?.message || err)); X.status = ""; render(); }
   });
@@ -1759,10 +1807,10 @@ function bindXbox() {
       const segs = X.path.split("/").filter(Boolean);
       if (segs.length < 2) { toast("Pick a folder inside a drive, not the drive root."); return; }
       const newName = prompt("Rename to", e.name);
-      if (!newName || newName.includes("/")) return;
+      if (!newName?.trim() || /[\\/]/.test(newName) || newName.trim() === e.name) return;
       const from = (X.path === "/" ? "" : X.path) + "/" + e.name;
       const to = (X.path === "/" ? "" : X.path) + "/" + newName.trim();
-      if (!confirm(`Rename ${e.name} to ${newName}?`)) return;
+      if (!await confirm(`Rename ${e.name} to ${newName}?`)) return;
       try {
         await N.invoke("ftp_rename", { ...xboxCon(), from, to });
         xboxBrowse(X.path);
@@ -1774,10 +1822,11 @@ function bindXbox() {
       const e = X.entries[+b.dataset.xbDel];
       if (!e) return;
       if (/^launch\.ini$/i.test(e.name)) { toast("launch.ini can't be deleted."); return; }
+      if (e.is_dir) { toast("Unpack only deletes single files on the console. Delete folders in Aurora."); return; }
       const segs = X.path.split("/").filter(Boolean);
       if (segs.length < 2) { toast("Can't delete drive roots."); return; }
       const path = (X.path === "/" ? "" : X.path) + "/" + e.name;
-      if (!confirm(`Delete ${e.name} on the console? This can't be undone.`)) return;
+      if (!await confirm(`Delete ${e.name} on the console? This can't be undone.`)) return;
       try {
         await N.invoke("ftp_delete", { ...xboxCon(), path });
         xboxBrowse(X.path);
@@ -1862,12 +1911,14 @@ function renderHomebrew() {
   </article>`).join("") || `<div class="preview-empty">Nothing matches.</div>`;
   return `<div class="overlay" data-hb-overlay><div class="dialog dialog-xl mods-dialog" data-homebrew role="dialog" aria-modal="true" aria-labelledby="hb-h">
     <h3 id="hb-h">${SV(18,18,ICONS.mod)} Homebrew Tools</h3>
+    <div class="dlg-body">
     <p class="mods-note" role="note">Reference cards for PC/console utilities only — not online mod menus. Unpack never bundles these apps; each button opens the real source page in your browser. After you download a tool zip via <b>Download from link</b>, you can place it under <code>USB\\Apps\\&lt;Name&gt;</code>.</p>
     <div class="mods-bar">
       <input data-hb-q type="search" value="${escapeHtml(homebrewView.q)}" placeholder="Search tools…" aria-label="Search homebrew tools" />
       <select data-hb-cat aria-label="Category"><option value="">All categories</option>${HB_CATS.map((c) => `<option value="${escapeHtml(c)}" ${homebrewView.cat === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}</select>
     </div>
     <div class="hb-grid">${cards}</div>
+    </div>
     <div class="actions actions-end-mt"><button class="btn btn-primary" data-hb-close type="button">Done</button></div>
   </div></div>`;
 }
@@ -1927,6 +1978,7 @@ async function openMods(tab = "library") {
   modsView.loading = false;
   render();
 }
+function closeMods() { modsView = null; unhideXbox(); render(); }
 async function identifyMods(items) {
   const res = await N.invoke("mod_identify", { paths: items.map((i) => i.path), hints: items.map((i) => hintFor(i.path)), learned: N.settings.modNames.map(({ key, tid }) => ({ key, tid })) }).catch((e) => items.map(() => ({ Err: String(e) })));
   items.forEach((it, k) => { const r = res[k] || {}; it.info = r.Ok || null; it.error = r.Err || ""; if (!it.mode) it.mode = defaultMode(it.info); });
@@ -1988,14 +2040,15 @@ function renderMods() {
   const grid = M.loading ? `<div class="preview-empty"><span class="spin">◌</span> Reading headers…</div>`
     : !M.items.length ? `<div class="preview-empty lib-empty">${EMPTY_MODS_ART}<div><strong>No mods added yet</strong><br>Add .xex plugins, CON/LIVE/PIRS packages or folders you already have on this PC.</div></div>`
     : !vis.length ? `<div class="preview-empty">Nothing matches.</div>`
-    : `<div class="mod-grid">${vis.map(([it, i]) => { const g = modGame(it); return `<button class="mod-card${i === M.sel ? " sel" : ""}" data-mod-card="${i}" type="button" title="${escapeHtml(it.path)}">
+    : `<div class="mod-grid">${vis.map(([it, i]) => { const g = modGame(it); return `<button class="mod-card${i === M.sel ? " sel" : ""}" data-mod-card="${i}" type="button" aria-pressed="${i === M.sel}" title="${escapeHtml(it.path)}">
         ${modTile(it)}<strong>${escapeHtml(it.builtin?.name || it.info?.name || N.baseName(it.path))}</strong>
         <span class="meta">${g ? escapeHtml(g.name) : `<span class="warn-text">Which game?</span>`}</span>
         <span><span class="pill">${escapeHtml(TYPE_LABEL[it.info?.kind] || "?")}</span>${g?.how === "guess" ? ` <span class="pill pill-soft">${g.conf}%</span>` : ""}${it.builtin ? ` <span class="pill" data-builtin-pill>Built-in</span>` : ""}${it.copy?.done ? ` <span class="pill ok">copied</span>` : ""}</span></button>`; }).join("")}</div>`;
   return `<div class="overlay" data-mods-overlay><div class="dialog dialog-xl mods-dialog" data-mods role="dialog" aria-modal="true" aria-labelledby="mods-h">
     <h3 id="mods-h">${SV(18, 18, ICONS.mod)} Mod Menus <span class="meta meta-h">${M.items.length ? M.items.length + " item" + (M.items.length === 1 ? "" : "s") : ""}</span></h3>
+    <div class="dlg-body" data-scroll="${escapeHtml(M.tab || "library")}">
     <p class="mods-note" role="note">For offline / modded-console use. Unpack doesn't include or link to any mods and ships no catalog. It only goes online when you click Download, or Refresh / Install for a catalog you set up — the page itself stays offline.</p>
-    <div class="mods-tabs"><button class="btn btn-sm ${M.tab === "library" || !M.tab ? "btn-secondary" : "btn-quiet"}" data-mods-tab="library" type="button">Your files</button><button class="btn btn-sm ${M.tab === "download" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="download" type="button">Download from link</button><button class="btn btn-sm ${M.tab === "names" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="names" type="button">Known names${(M.names || []).length ? ` (${M.names.length})` : ""}</button><button class="btn btn-sm ${M.tab === "catalog" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="catalog" type="button">Catalog${catalogView?.updates ? ` <span class="pill" data-cat-upd-count>${catalogView.updates} update${catalogView.updates === 1 ? "" : "s"}</span>` : ""}</button></div>
+    <div class="mods-tabs"><button class="btn btn-sm ${M.tab === "library" || !M.tab ? "btn-secondary" : "btn-quiet"}" data-mods-tab="library" type="button" aria-pressed="${M.tab === "library" || !M.tab}">Your files</button><button class="btn btn-sm ${M.tab === "download" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="download" type="button" aria-pressed="${M.tab === "download"}">Download from link</button><button class="btn btn-sm ${M.tab === "names" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="names" type="button" aria-pressed="${M.tab === "names"}">Known names${(M.names || []).length ? ` (${M.names.length})` : ""}</button><button class="btn btn-sm ${M.tab === "catalog" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="catalog" type="button" aria-pressed="${M.tab === "catalog"}">Catalog${catalogView?.updates ? ` <span class="pill" data-cat-upd-count>${catalogView.updates} update${catalogView.updates === 1 ? "" : "s"}</span>` : ""}</button></div>
     ${M.tab === "download" ? renderModsDownload(M) : ""}${M.tab === "names" ? renderModNames(M) : ""}${M.tab === "catalog" ? renderCatalog() : ""}
     <div class="mods-bar${M.tab === "download" || M.tab === "names" || M.tab === "catalog" ? " is-hidden" : ""}">
       <input data-mods-q type="search" value="${escapeHtml(M.q)}" placeholder="Search your mods…" aria-label="Search your mods" />
@@ -2004,6 +2057,7 @@ function renderMods() {
       <button class="btn btn-secondary btn-sm" data-mods-add-files type="button" title="Add .xex plugins or packages">${SV(16, 16, ICONS.plus)} Add files…</button><button class="btn btn-secondary btn-sm" data-mods-add-folder type="button" title="Add a whole mod folder">${icon("folder")} Add folder…</button>
     </div>
     <div class="mods-body${M.tab === "download" || M.tab === "names" || M.tab === "catalog" ? " is-hidden" : ""}">${grid}${M.sel >= 0 && M.items[M.sel] && !M.loading ? renderModDetails(M.items[M.sel], M.sel) : ""}</div>
+    </div>
     <div class="actions actions-end-mt"><button class="btn btn-primary" data-mods-close type="button">Done</button></div>
   </div></div>`;
 }
@@ -2433,6 +2487,7 @@ function renderModsDownload(M) {
       <button class="btn btn-quiet btn-sm" data-dl-import type="button" title="Import saved links from JSON or CSV">Import list…</button>
       ${job && !job.done && !job.error ? `<button class="btn btn-quiet btn-sm" data-dl-cancel type="button">Cancel</button>` : ""}
     </div>
+    <p class="meta" data-dl-dest>Saves to: ${d.destDir ? escapeHtml(d.destDir) : "Unpack's own download folder"}</p>
     ${job ? `<div class="qbar"><div data-job-bar="${escapeHtml(job.id)}" class="qbar-fill"></div></div><div class="${job.error ? "danger" : "meta"}" data-job-status="${escapeHtml(job.id)}">${escapeHtml(job.error || job.status || "")}</div>` : ""}
     ${d.last ? `<div class="dl-result"><strong>${escapeHtml(d.last.name)}</strong> · ${formatBytes(d.last.bytes)}<div class="meta">SHA-256: <code data-dl-sha>${escapeHtml(d.last.sha256)}</code></div>
       <div class="actions"><button class="btn btn-secondary btn-sm" data-dl-add-mod type="button">Add to Mod library</button>
@@ -2441,7 +2496,7 @@ function renderModsDownload(M) {
     <h4 class="meta meta-saved">Saved links <span class="meta">(${(M.links || []).length})</span></h4>
     <div class="mod-list">${(M.links || []).map((l, i) => `<div class="mod-row"><div class="mod-info"><strong>${escapeHtml(l.name || l.url)}</strong><span class="meta" title="${escapeHtml(l.url)}">${escapeHtml(l.url)}</span>
       ${l.game ? `<span class="pill">${escapeHtml(l.game)}</span>` : ""}${l.notes ? `<span>${escapeHtml(l.notes)}</span>` : ""}</div>
-      <div class="mod-act"><div class="actions"><button class="btn btn-secondary btn-sm" data-dl-reuse="${i}" type="button">Download</button><button class="btn btn-quiet btn-sm" data-dl-edit="${i}" type="button">Edit</button><button class="btn btn-quiet btn-sm" data-dl-del="${i}" type="button" aria-label="Delete">${SV(14,14,ICONS.x)}</button></div></div></div>`).join("") || `<div class="preview-empty">No saved links yet. Paste a URL and click Save link.</div>`}</div>
+      <div class="mod-act"><div class="actions"><button class="btn btn-secondary btn-sm" data-dl-reuse="${i}" type="button">Download</button><button class="btn btn-quiet btn-sm" data-dl-edit="${i}" type="button">Edit</button><button class="btn btn-quiet btn-sm" data-dl-del="${i}" type="button" aria-label="Delete ${escapeHtml(l.name || l.url)}">${SV(14,14,ICONS.x)}</button></div></div></div>`).join("") || `<div class="preview-empty">No saved links yet. Paste a URL and click Save link.</div>`}</div>
   </div>`;
 }
 let downloadBusy = false;
@@ -2493,7 +2548,7 @@ function bindMods() {
   const root = app.querySelector("[data-mods]");
   if (!root) return;
   const M = modsView;
-  const close = () => { modsView = null; render(); };
+  const close = closeMods;
   root.querySelector("[data-mods-close]")?.addEventListener("click", close);
   app.querySelector("[data-mods-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
   root.querySelectorAll("[data-mods-tab]").forEach((b) => b.addEventListener("click", async () => { M.tab = b.dataset.modsTab; if (M.tab === "catalog") await openCatalog(); else render(); }));
@@ -2543,11 +2598,12 @@ function bindMods() {
     const hb = matchHomebrewName(M.dl.last.name);
     copyDownloadToUsbApps(M.dl.last.path, (hb && hb.name) || M.dl.name || N.baseName(M.dl.last.name).replace(/\.[^.]+$/, ""));
   });
+  for (const [attr, key] of [["name", "name"], ["game", "game"], ["notes", "notes"], ["sha-expect", "sha"]]) root.querySelector(`[data-dl-${attr}]`)?.addEventListener("input", (e) => { M.dl[key] = e.target.value; });
   root.querySelector("[data-dl-export]")?.addEventListener("click", () => exportSavedLinks(M.links || []));
   root.querySelector("[data-dl-import]")?.addEventListener("click", () => importSavedLinks(M));
   root.querySelector("[data-dl-folder]")?.addEventListener("click", async () => {
     const p = await N.pickFolder("Download into this folder");
-    if (p) { M.dl.destDir = p; toast("Downloads go to " + p); }
+    if (p) { M.dl.destDir = p; toast("Downloads go to " + p); render(); }
   });
   root.querySelector("[data-dl-cancel]")?.addEventListener("click", () => { if (M.dl.job) N.invoke("cancel_job", { id: M.dl.job.id }); });
   root.querySelector("[data-dl-add-mod]")?.addEventListener("click", () => { if (M.dl.last) addMods([M.dl.last.path]); });
@@ -2821,7 +2877,7 @@ function renderHistory() {
         <span class="name" title="${escapeHtml(e.output || e.source || "")}">${escapeHtml(e.name)}</span>
         <span class="size">${escapeHtml(e.label || e.result)}</span>
         <span class="size">${escapeHtml(timeAgo(e.at))}</span>
-        ${e.output && mark !== "failed" ? `<button class="btn btn-quiet" data-reveal="${escapeHtml(String(e.at))}" type="button">Show</button>` : `<span></span>`}
+        ${e.output && mark !== "failed" ? `<button class="btn btn-quiet" data-reveal="${escapeHtml(String(e.at))}" type="button" aria-label="Show ${escapeHtml(e.name)} in Explorer">Show</button>` : `<span></span>`}
       </div>`;
     })
     .join("");
@@ -2874,16 +2930,21 @@ function openComposer(items = []) {
   render();
 }
 
+function closeComposer() {
+  if (composer?.busy) { toast("An archive is still being created. Cancel it first."); return; }
+  composer = null;
+  render();
+}
 function renderComposer() {
   if (!composer) return "";
   const c = composer;
   const total = c.items.reduce((n, i) => n + (i.is_dir ? 0 : i.size), 0);
   const rows = c.items
-    .map((it, i) => `<div class="row"><span>${icon(it.is_dir ? "folder" : "file")}</span><span class="name" title="${escapeHtml(it.path)}">${escapeHtml(it.name)}</span><span class="size">${it.is_dir ? "folder" : formatBytes(it.size)}</span>${c.busy ? "" : `<button class="btn btn-quiet" data-cmp-remove="${i}" type="button" aria-label="Remove">×</button>`}</div>`)
+    .map((it, i) => `<div class="row"><span>${icon(it.is_dir ? "folder" : "file")}</span><span class="name" title="${escapeHtml(it.path)}">${escapeHtml(it.name)}</span><span class="size">${it.is_dir ? "folder" : formatBytes(it.size)}</span>${c.busy ? "" : `<button class="btn btn-quiet" data-cmp-remove="${i}" type="button" aria-label="Remove ${escapeHtml(it.name)}">×</button>`}</div>`)
     .join("");
   return `<div class="overlay"><form class="dialog dialog-wide" data-composer>
     <h3>Create archive</h3>
-    <p>${c.items.length} item${c.items.length === 1 ? "" : "s"}${total ? " · " + formatBytes(total) + " of files" : ""}. Drop more files or folders onto the window to add them.</p>
+    <p>${c.items.length ? `${c.items.length} item${c.items.length === 1 ? "" : "s"}${total ? " · " + formatBytes(total) + " of files" : ""}. Drop more files or folders onto the window to add them.` : "Add the files and folders to pack, or drop them onto the window."}</p>
     <div class="cmp-list">${rows || `<div class="preview-empty">Nothing added yet.</div>`}</div>
     <div class="actions actions-my1">
       <button class="btn btn-secondary" data-cmp-add-files type="button" ${c.busy ? "disabled" : ""}>Add files</button>
@@ -2926,11 +2987,10 @@ function bindComposer() {
   form.querySelector("[data-cmp-format]")?.addEventListener("change", (e) => { c.format = e.target.value; render(); });
   form.querySelector("[data-cmp-level]")?.addEventListener("change", (e) => { c.level = Number(e.target.value); });
   form.querySelectorAll("[data-cmp-remove]").forEach((b) => b.addEventListener("click", () => { c.items.splice(Number(b.dataset.cmpRemove), 1); render(); }));
-  form.querySelector("[data-cmp-close]")?.addEventListener("click", () => { composer = null; render(); });
+  form.querySelector("[data-cmp-close]")?.addEventListener("click", closeComposer);
   form.querySelector("[data-cmp-cancel]")?.addEventListener("click", () => N.invoke("cancel_job", { id: c.id }).catch(() => {}));
   const add = async (directory) => {
-    const res = await window.__TAURI__.dialog.open({ multiple: true, directory, title: directory ? "Add folders" : "Add files" });
-    const paths = res ? (Array.isArray(res) ? res : [res]) : [];
+    const paths = directory ? await N.pickFolders("Add folders") : await N.pickFiles("Add files");
     const infos = [];
     for (const p of paths) infos.push(await N.invoke("file_info", { path: p }));
     openComposer(infos);
@@ -3068,6 +3128,11 @@ function refreshDiscs() {
   for (const i of godPanel.items) if (i.phase === "ready" && i.discLine !== undefined) offerCompanions(i);
 }
 
+function closeGod() {
+  if (godPanel?.busy) { toast("ISOs are still converting. Cancel them first."); return; }
+  godPanel = null;
+  render();
+}
 function renderGod() {
   if (!godPanel) return "";
   const g = godPanel;
@@ -3078,10 +3143,10 @@ function renderGod() {
       (i) => `<div class="god-row">
       <div class="god-top"><span class="dot ${i.phase === "done" ? "saved" : i.phase === "failed" ? "failed" : i.phase === "working" || i.phase === "queued" ? "saving" : "ready"}"></span>
         ${fileIcon(i.phase === "done" ? "god" : i.name)}<span class="name" title="${escapeHtml(i.path)}">${escapeHtml(i.name)}</span>${i.auto ? `<span class="pill">AUTO</span>` : ""}
-        ${i.phase === "working" || i.phase === "queued" ? `<button class="btn btn-quiet" data-god-cancel="${escapeHtml(i.id)}" type="button">Cancel</button>` : g.busy && i.phase !== "done" ? "" : `<button class="btn btn-quiet" data-god-remove="${escapeHtml(i.id)}" type="button" aria-label="Remove">×</button>`}</div>
+        ${i.phase === "working" || i.phase === "queued" ? `<button class="btn btn-quiet" data-god-cancel="${escapeHtml(i.id)}" type="button">Cancel</button>` : g.busy && i.phase !== "done" ? "" : `<button class="btn btn-quiet" data-god-remove="${escapeHtml(i.id)}" type="button" aria-label="Remove ${escapeHtml(i.name)}">×</button>`}</div>
       <label class="god-title">Game title <input data-god-title="${escapeHtml(i.id)}" value="${escapeHtml(i.title)}" ${i.phase === "ready" || i.phase === "failed" ? "" : "disabled"} placeholder="Shown on the Xbox dashboard" maxlength="63" /></label>
       <div class="qbar"><div data-job-bar="${escapeHtml(i.id)}" class="qbar-fill"></div></div>
-      <div class="qstatus" data-job-status="${escapeHtml(i.id)}">${escapeHtml(i.status)}</div>
+      <div class="qstatus" data-job-status="${escapeHtml(i.id)}" data-status-kind="plain">${escapeHtml(i.status)}</div>
       ${i.discLine ? `<div class="meta" data-god-discs>${escapeHtml(i.discLine)}</div>` : ""}
       ${i.discWarn && i.phase !== "done" ? `<div class="warn-text" data-god-missing>⚠ ${escapeHtml(i.discWarn)}</div>` : ""}
       ${i.warning && i.phase !== "failed" ? `<div class="error-box" data-god-warning>${escapeHtml(i.warning)}</div>` : ""}
@@ -3095,7 +3160,7 @@ function renderGod() {
   const verify = g.verifyPath ? `<div class="meta" data-god-verify-out>${escapeHtml(g.verifyMsg || "")}</div>` : "";
   return `<div class="overlay"><div class="dialog dialog-wide" data-god>
     <h3>Xbox 360 ISO → GOD / extracted folder</h3>
-    <p>Turns Xbox 360 (and original Xbox) disc images into either Games on Demand (GOD) for HDD launch, or an extracted folder with <code>default.xex</code> and all game files (needed by many mods). Copy GOD Title-ID folders to <code>Content/0000000000000000/</code> (pick that folder, the <code>Content</code> folder or the drive itself as output and the game goes straight into <code>&lt;TitleID&gt;\\00007000</code>, with no "(GOD)" folder around it; another disc joins the same TitleID folder, and a disc that's already there is skipped), or extracted games to <code>Games\&lt;Name&gt;</code>. Only convert games you own.</p>
+    <p>Turns Xbox 360 (and original Xbox) disc images into either Games on Demand (GOD) for HDD launch, or an extracted folder with <code>default.xex</code> and all game files (needed by many mods). Copy GOD Title-ID folders to <code>Content/0000000000000000/</code> (pick that folder, the <code>Content</code> folder or the drive itself as output and the game goes straight into <code>&lt;TitleID&gt;\\00007000</code>, with no "(GOD)" folder around it; another disc joins the same TitleID folder, and a disc that's already there is skipped), or extracted games to <code>Games\\&lt;Name&gt;</code>. Only convert games you own.</p>
     <div class="cmp-list">${rows || `<div class="preview-empty">Add ISO files, or drop them onto the window.</div>`}</div>
     ${offer}
     <div class="actions actions-my08">
@@ -3104,9 +3169,9 @@ function renderGod() {
       <button class="btn btn-quiet" data-god-verify type="button" ${g.busy ? "disabled" : ""} title="Check an existing GOD folder without writing">Verify only…</button>
     </div>
     ${verify}
-    <p class="meta meta-mb8">Output: ${dest ? escapeHtml(dest) : "not chosen yet"}${g.items.some((i) => i.auto) ? " (auto conversions go next to each ISO)" : ""}. Needs about as much free space as each game.</p>
+    <p class="meta meta-mb8">Output: ${dest ? escapeHtml(dest) : "not chosen yet, so choose a folder to start"}${g.items.some((i) => i.auto) ? " (auto conversions go next to each ISO)" : ""}. Needs about as much free space as each game.</p>
     <div class="actions">
-      ${g.busy ? `<button class="btn btn-secondary" data-god-cancel-all type="button">Cancel all</button>` : `<button class="btn btn-primary" data-god-go type="button" ${ready && dest ? "" : "disabled"} title="Games on Demand">Convert to GOD ${ready || ""}</button><button class="btn btn-secondary" data-god-xex type="button" ${ready && dest ? "" : "disabled"} title="Extract XDVDFS to Game Name\\ with default.xex">Extract folder (XEX) ${ready || ""}</button><button class="btn btn-quiet" data-god-close type="button">Close</button>`}
+      ${g.busy ? `<button class="btn btn-secondary" data-god-cancel-all type="button">Cancel all</button>` : `<button class="btn btn-primary" data-god-go type="button" ${ready && dest ? "" : "disabled"} title="Games on Demand">Convert to GOD${ready ? ` (${ready})` : ""}</button><button class="btn btn-secondary" data-god-xex type="button" ${ready && dest ? "" : "disabled"} title="Extract XDVDFS to Game Name\\ with default.xex">Extract folder (XEX)${ready ? ` (${ready})` : ""}</button><button class="btn btn-quiet" data-god-close type="button">Close</button>`}
     </div>
   </div></div>`;
 }
@@ -3120,17 +3185,17 @@ function bindGod() {
   root.querySelectorAll("[data-god-remove]").forEach((el) => el.addEventListener("click", () => { g.items = g.items.filter((i) => i.id !== el.dataset.godRemove); render(); refreshDiscs(); }));
   root.querySelectorAll("[data-god-cancel]").forEach((el) => el.addEventListener("click", () => cancelGod(find(el.dataset.godCancel))));
   root.querySelector("[data-god-cancel-all]")?.addEventListener("click", () => g.items.forEach((i) => cancelGod(i)));
-  root.querySelector("[data-god-close]")?.addEventListener("click", () => { godPanel = null; render(); });
+  root.querySelector("[data-god-close]")?.addEventListener("click", closeGod);
   root.querySelector("[data-god-dest]")?.addEventListener("click", async () => {
     const p = await N.pickFolder("Where should the GOD folders go?");
     if (p) { localStorage.setItem(GOD_DEST_KEY, p); render(); refreshDiscs(); }
   });
   root.querySelector("[data-god-add]")?.addEventListener("click", async () => {
-    const res = await window.__TAURI__.dialog.open({ multiple: true, title: "Pick Xbox ISOs", filters: [{ name: "Disc images", extensions: ["iso"] }] });
-    const paths = res ? (Array.isArray(res) ? res : [res]) : [];
-    const infos = [];
-    for (const p of paths) infos.push(await N.invoke("file_info", { path: p }));
-    openGod(infos);
+    try {
+      const infos = [];
+      for (const p of await N.pickIsos("Pick Xbox ISOs")) infos.push(await N.invoke("file_info", { path: p }));
+      openGod(infos);
+    } catch (err) { toast(friendlyError(err)); }
   });
   root.querySelector("[data-god-offer-yes]")?.addEventListener("click", async () => {
     const paths = g.offer || [];
@@ -3387,7 +3452,8 @@ const DROP_ART = `<svg viewBox="0 0 168 112" aria-hidden="true"><defs><linearGra
 // ---- Settings panel ----
 const SETTINGS_EXPORT_KEYS = ["destMode", "destPath", "autoIso", "delIso", "autoDlc", "autoTu", "moveDlc", "libraries", "mods", "modNames", "theme", "notify", "links", "consoles", "xboxLastDest", "xboxDrives", "maxJobs", "nested", "discord", "dlMaxGb", "companionDisc", "releaseCheck", "coverNet", "destPresets", "libSort", "libFilterKind", "libQuery"];
 async function exportSettings() {
-  const includePw = confirm("Include saved Xbox FTP passwords in the export file?\n\nAnyone with this file can log into your console. Leave them out unless you need a full backup.");
+  // The dialog plugin makes confirm() async in the app: always await it, or it counts as "yes".
+  const includePw = await confirm("Include saved Xbox FTP passwords in the export file?\n\nAnyone with this file can log into your console. Leave them out unless you need a full backup.");
   const data = { version: 1, exportedAt: new Date().toISOString(), settings: {} };
   for (const k of SETTINGS_EXPORT_KEYS) {
     const v = localStorage.getItem("unpack." + k);
@@ -3421,12 +3487,13 @@ function importSettings() {
       for (const [k, v] of Object.entries(plan.apply)) if (SETTINGS_EXPORT_KEYS.includes(k)) localStorage.setItem("unpack." + k, v);
       if (plan.optIns.length) {
         const names = { releaseCheck: "check for new Unpack versions", coverNet: "download cover art", discord: "Discord Rich Presence" };
-        if (confirm("This settings file turns on features that use the internet:\n\n- " + plan.optIns.map((k) => names[k] || k).join("\n- ") + "\n\nTurn them on?")) {
+        if (await confirm("This settings file turns on features that use the internet:\n\n- " + plan.optIns.map((k) => names[k] || k).join("\n- ") + "\n\nTurn them on?")) {
           for (const k of plan.optIns) localStorage.setItem("unpack." + k, "1");
         }
       }
       const skipped = plan.dropped.length ? ` Skipped: ${plan.dropped.join(", ")} (invalid, or folders on this PC that you pick again).` : "";
-      toast("Settings imported." + skipped + " Re-open dialogs to refresh.");
+      window.__applyTheme?.();
+      toast("Settings imported." + skipped);
       render();
     } catch (e) { toast("Could not import: " + e.message); }
   };
@@ -3443,6 +3510,7 @@ function renderSettings() {
   const seg = (v, l) => `<button type="button" data-theme-set="${v}" aria-pressed="${t === v}">${l}</button>`;
   return `<div class="overlay" data-settings-overlay><div class="dialog dialog-wide dialog-settings" data-settings role="dialog" aria-modal="true" aria-labelledby="set-h">
     <h3 id="set-h">${icon("gear")} Settings</h3>
+    <div class="dlg-body">
     <div class="set-group"><h4>Appearance</h4>
       <div class="set-row"><div class="txt"><strong>Theme</strong><small>System follows your Windows light/dark setting.</small></div>
         <div class="seg" role="group" aria-label="Theme">${seg("system", "System")}${seg("light", "Light")}${seg("dark", "Dark")}</div></div>
@@ -3470,7 +3538,7 @@ function renderSettings() {
       <div class="set-row set-stack"><div class="txt"><strong>Game library folders</strong><small>Where Unpack looks for your games (GOD folders or <code>Content\\0000000000000000</code>). The chosen output folder is always included.</small></div>
         <div class="cmp-list set-mt">${N.settings.libraries.map((l, i) => {
           const need = libraryGrants[l] === false;
-          return `<div class="row${need ? " row-warn" : ""}"><span class="name" title="${escapeHtml(l)}">${escapeHtml(l)}</span>${need ? `<span class="warn-text set-grant-hint">No file access</span><button class="btn btn-secondary btn-sm" data-lib-grant="${i}" type="button">Grant access</button>` : ""}<button class="btn btn-quiet" data-lib-remove="${i}" type="button" aria-label="Remove">${SV(14, 14, ICONS.x)}</button></div>`;
+          return `<div class="row${need ? " row-warn" : ""}"><span class="name" title="${escapeHtml(l)}">${escapeHtml(l)}</span>${need ? `<span class="warn-text set-grant-hint">No file access</span><button class="btn btn-secondary btn-sm" data-lib-grant="${i}" type="button">Grant access</button>` : ""}<button class="btn btn-quiet" data-lib-remove="${i}" type="button" aria-label="Remove ${escapeHtml(l)}">${SV(14, 14, ICONS.x)}</button></div>`;
         }).join("") || `<div class="preview-empty set-empty">No extra folders yet.</div>`}</div>
         ${foundRoots ? `<div class="cmp-list set-mt">${foundRoots.length ? foundRoots.map((r, i) => `<div class="row"><span class="name">${escapeHtml(r)}</span><button class="btn btn-secondary btn-sm" data-root-add="${i}" type="button" ${N.settings.libraries.includes(r) ? "disabled" : ""}>${N.settings.libraries.includes(r) ? "Added" : "Add"}</button></div>`).join("") : `<div class="preview-empty set-empty">No Content folders found at the top of any drive.</div>`}</div>` : ""}
         <div class="actions set-mt"><button class="btn btn-secondary btn-sm" data-lib-add type="button">Add folder…</button><button class="btn btn-secondary btn-sm" data-lib-scan type="button">Scan drives for Content folders</button></div></div>
@@ -3501,22 +3569,24 @@ function renderSettings() {
         <label class="switch"><input type="checkbox" data-set-discord aria-label="Show Unpack on Discord" ${N.settings.discordPresence ? "checked" : ""}/><span></span></label></div>
     </div>` : ""}
     <div class="set-group"><h4>Updates &amp; backup</h4>
-      <div class="set-row"><div class="txt"><strong>Check for updates on startup</strong><small>Opt-in. Compares this build to the latest release (network).</small></div>
+      <div class="set-row"><div class="txt"><strong>Check for updates on startup</strong><small>Off by default. When on, Unpack asks GitHub for the latest release each time it starts.</small></div>
         <label class="switch"><input type="checkbox" data-set-release aria-label="Check for updates" ${N.settings.releaseCheck ? "checked" : ""}/><span></span></label></div>
-      <div class="set-row"><div class="txt"><strong>Export / import settings</strong><small>One JSON file. Console FTP passwords are optional — exporting them is warned in the dialog.</small></div>
+      <div class="set-row"><div class="txt"><strong>Export / import settings</strong><small>One JSON file. Unpack asks before it includes saved console passwords.</small></div>
         <div class="actions"><button class="btn btn-secondary btn-sm" data-set-export type="button">Export…</button><button class="btn btn-secondary btn-sm" data-set-import type="button">Import…</button></div></div>
+    </div>
     </div>
     <div class="actions set-done"><button class="btn btn-primary" data-settings-close type="button">Done</button></div>
   </div></div>`;
 }
+async function openSettings() { settingsOpen = true; if (N.IS_DESKTOP) await refreshLibraryGrants(); render(); }
+function closeSettings() { settingsOpen = false; confirmDelIso = false; foundRoots = null; render(); }
 function bindSettings() {
-  app.querySelector("[data-action=settings]")?.addEventListener("click", async () => { settingsOpen = true; await refreshLibraryGrants(); render(); app.querySelector("[data-settings-close]")?.focus(); });
+  app.querySelector("[data-action=settings]")?.addEventListener("click", openSettings);
   const root = app.querySelector("[data-settings]");
   if (!root) return;
-  const close = () => { settingsOpen = false; confirmDelIso = false; foundRoots = null; render(); app.querySelector("[data-action=settings]")?.focus(); };
+  const close = closeSettings;
   root.querySelector("[data-settings-close]")?.addEventListener("click", close);
   app.querySelector("[data-settings-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
-  root.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
   root.querySelector("[data-setting=notify]")?.addEventListener("change", (e) => { N.settings.notify = e.target.checked; });
   root.querySelectorAll("[data-theme-set]").forEach((b) => b.addEventListener("click", () => { N.settings.theme = b.dataset.themeSet; window.__applyTheme?.(); render(); }));
   root.querySelector("[data-set-deliso]")?.addEventListener("change", (e) => {
@@ -4107,6 +4177,14 @@ async function runExtract(job, password) {
 
 function friendlyError(err) {
   const raw = String(err?.message || err || "Could not extract this archive.");
+  if (N.IS_DESKTOP) {
+    // Errors from the Rust side are already worded for people. The rest of this function is about
+    // browser limits that the desktop app doesn't have.
+    if (raw === "PASSWORD_REQUIRED") return "This is password-protected. Extract the archive to enter the password.";
+    if (raw === "WRONG_PASSWORD") return "That password didn't work.";
+    if (raw === "CANCELLED") return "Cancelled.";
+    return raw;
+  }
   if (/could not be found at the time an operation was processed|NotFoundError/i.test(raw)) {
     return "Windows could not create that path. It is usually too long — this pack repeats the game name inside the archive. Unpack now skips that duplicate folder and shortens the rest. Write this archive again.";
   }
@@ -4128,7 +4206,7 @@ function renderPassword() {
   return `<div class="overlay"><form class="dialog" data-pw>
     <h3>Password needed</h3>
     <p>${passwordPrompt.wrong ? `<span class="danger">That password didn't work.</span> ` : ""}${escapeHtml(passwordPrompt.filename)} is encrypted. Nothing is uploaded — the password stays on this computer.</p>
-    <input id="pw" type="password" autocomplete="off" placeholder="Archive password" />
+    <input id="pw" type="password" aria-label="Archive password" autocomplete="off" placeholder="Archive password" />
     <div class="actions">
       <button class="btn btn-primary" type="submit">Unlock</button>
       <button class="btn btn-secondary" type="button" data-pw-cancel>Cancel</button>
@@ -4199,7 +4277,7 @@ function renderQueueJobs() {
         <button class="qname" data-open="${escapeHtml(j.id)}" type="button"><span class="dot ${escapeHtml(j.phase || "opening")}"></span>${fileIcon(j.name)}<span class="name">${escapeHtml(j.name)}</span></button>
         <div class="qbar"><div data-job-bar="${escapeHtml(j.id)}" class="qbar-fill"></div></div>
         <span class="qstatus" data-job-status="${escapeHtml(j.id)}">${escapeHtml(j.status || j.phase)}</span>
-        ${j.phase === "queued" && waitIds.has(j.id) ? `<span class="actions"><button class="btn btn-quiet btn-sm" data-queue-up="${escapeHtml(j.id)}" type="button" title="Move up">↑</button><button class="btn btn-quiet btn-sm" data-queue-down="${escapeHtml(j.id)}" type="button" title="Move down">↓</button><button class="btn btn-quiet btn-sm" data-queue-front="${escapeHtml(j.id)}" type="button" title="Move to front">⤒</button><button class="btn btn-quiet btn-sm" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button></span>` : j.phase === "saving" || j.phase === "queued" ? `<button class="btn btn-quiet" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button>` : `<span></span>`}
+        ${j.phase === "queued" && waitIds.has(j.id) ? `<span class="actions"><button class="btn btn-quiet btn-sm" data-queue-up="${escapeHtml(j.id)}" type="button" title="Move up" aria-label="Move up: ${escapeHtml(j.name)}">↑</button><button class="btn btn-quiet btn-sm" data-queue-down="${escapeHtml(j.id)}" type="button" title="Move down" aria-label="Move down: ${escapeHtml(j.name)}">↓</button><button class="btn btn-quiet btn-sm" data-queue-front="${escapeHtml(j.id)}" type="button" title="Move to front" aria-label="Move to front: ${escapeHtml(j.name)}">⤒</button><button class="btn btn-quiet btn-sm" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button></span>` : j.phase === "saving" || j.phase === "queued" ? `<button class="btn btn-quiet" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button>` : `<span></span>`}
       </div>${(j.gods || []).map((g) => `<div class="qrow sub">
         <span class="qname" title="${escapeHtml(g.error || g.path)}"><span class="dot ${escapeHtml(g.phase)}"></span>${fileIcon(g.phase === "saved" ? "god" : g.name)}<span class="name">${escapeHtml(g.name)}</span></span>
         <div class="qbar"><div data-job-bar="${escapeHtml(g.id)}" class="qbar-fill"></div></div>
@@ -4242,7 +4320,12 @@ function renderDesk() {
 }
 
 function render() {
+  // A rebuild between mouse down and mouse up would swallow the click (leaving a field you just
+  // edited does exactly that), so wait for the button to come up.
+  if (pointerHeld) { renderPending = true; return; }
+  renderPending = false;
   const active = activeJob();
+  const view = captureView();
   app.innerHTML = `
     <header class="header">
       <div class="brand">
@@ -4268,11 +4351,11 @@ function render() {
         !jobs.length
           ? `<section class="empty">
               <h2>Drop an archive.</h2>
-              <p>Choose a destination, then drop one archive or a whole set. Each one lands in its own folder. Nothing leaves this tab.</p>
+              <p>Choose a destination, then drop one archive or a whole set. Each one lands in its own folder. Nothing leaves this ${N.IS_DESKTOP ? "PC" : "tab"}.</p>
               <button class="drop" data-action="pick" type="button">
                 <div class="drop-inner">
                   <div class="drop-art">${DROP_ART}</div>
-                  <div><strong>Drop files here</strong><span>or click to browse · multi-select is fine · Ctrl/⌘ O</span></div>
+                  <div><strong>Drop files here</strong><span>or click to browse · multi-select is fine · ${N.IS_DESKTOP ? "Ctrl+O" : "Ctrl/⌘ O"}</span></div>
                   <div class="formats">${fileIcon("a.zip")}${fileIcon("a.rar")}${fileIcon("a.7z")}${N.IS_DESKTOP ? fileIcon("a.iso") : ""}</div>
                 </div>
               </button>
@@ -4283,7 +4366,7 @@ function render() {
       }
       ${renderHistory()}
     </main>
-    <div class="foot">Files stay on this computer. Everything runs offline${N.IS_DESKTOP ? (nativeOk ? " · 7-Zip engine" : " · built-in engine") : ""}.</div>
+    <div class="foot">Files stay on this computer. ${N.IS_DESKTOP ? "Unpack goes online only for features you use or turn on" : "Everything runs offline"}${N.IS_DESKTOP ? (nativeOk ? " · 7-Zip engine" : " · built-in engine") : ""}.</div>
     ${renderComposer()}
     ${renderGod()}
     ${renderSettings()}
@@ -4297,6 +4380,144 @@ function render() {
   bind();
   updatePresence();
   paintAllJobBars();
+  restoreView(view);
+}
+
+// ---------------------------------------------------------------------------
+// render() rebuilds the whole page. These two carry over what the DOM alone knows (focus, half-typed
+// text, scroll positions, which windows are already open), so a job finishing in the background doesn't
+// interrupt what you're doing.
+// ---------------------------------------------------------------------------
+// Every window: how to find it, what Escape does, and what gets focus when it opens (default: the
+// window itself, so it starts at the top and a screen reader reads its title).
+const DIALOGS = {
+  composer: { sel: "[data-composer]", close: closeComposer },
+  god: { sel: "[data-god]", close: closeGod },
+  settings: { sel: "[data-settings]", close: closeSettings },
+  library: { sel: "[data-library]", close: closeLibrary },
+  folder: { sel: "[data-folder-overlay] .dialog", close: () => { folderConfirm = null; render(); } },
+  mods: { sel: "[data-mods]", close: closeMods },
+  homebrew: { sel: "[data-homebrew]", close: () => { homebrewView = null; render(); } },
+  xbox: { sel: "[data-xbox]", close: closeXbox },
+  shots: { sel: "[data-xb-shots-overlay] .dialog", close: () => { if (!xboxView.shotsBusy) { xboxView.shots = null; render(); } } },
+  shortcuts: { sel: "[data-sc-overlay] .dialog", close: () => { shortcutsOpen = false; render(); } },
+  password: { sel: "[data-pw]", close: () => app.querySelector("[data-pw-cancel]")?.click(), focus: "#pw" },
+  exportFmt: { sel: "[data-fmt-overlay] .dialog", close: () => app.querySelector("[data-fmt-cancel]")?.click(), focus: "[data-fmt-json]" },
+  dlcPick: { sel: "[data-dlc-pick-overlay] .dialog", close: () => app.querySelector("[data-dlc-pick-skip]")?.click() },
+};
+let pointerHeld = false;
+let pointerTimer = null;
+let renderPending = false;
+let dialogStack = []; // open windows, oldest first: { key, opener }
+let wantFocus = null; // the control to go back to when it was disabled or missing for a moment
+const SCROLLERS = ".dialog, .dlg-body, .cmp-list, .tree, .qlist, .queue, .mod-grid, .hb-grid, .xb-list, .preview-body, .xb-shot-grid, .sc-list-scroll";
+const ENTRANCES = [".main", ".tips", ".summary", ".panel", ".qrow", ".mod-card"];
+
+/** A selector + position that finds the same control again after a rebuild. */
+function focusKey(el) {
+  if (!el || !app.contains(el)) return null;
+  if (el.id) return { sel: "#" + CSS.escape(el.id), n: 0 };
+  const data = [...el.attributes].filter((a) => a.name.startsWith("data-"));
+  if (!data.length || el.matches(".dialog")) return null;
+  const sel = el.tagName.toLowerCase() + data.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+  return { sel, n: [...app.querySelectorAll(sel)].indexOf(el) };
+}
+const findKey = (k) => (k ? app.querySelectorAll(k.sel)[k.n] || null : null);
+const dialogKeyOf = (el) => Object.keys(DIALOGS).find((k) => el.closest(".overlay")?.querySelector(DIALOGS[k].sel)) || "page";
+function scrollKeys() {
+  const seen = {};
+  return [...app.querySelectorAll(SCROLLERS)].map((el) => {
+    // data-scroll names what the list shows (a folder, a tab): different content starts at the top.
+    const base = `${dialogKeyOf(el)}|${el.classList[0]}|${el.dataset.scroll || ""}`;
+    seen[base] = (seen[base] || 0) + 1;
+    return [`${base}|${seen[base]}`, el];
+  });
+}
+
+function captureView() {
+  const el = document.activeElement;
+  const key = focusKey(el);
+  if (key) wantFocus = key;
+  const text = key && /^(INPUT|TEXTAREA)$/.test(el.tagName) && !/^(checkbox|radio)$/.test(el.type);
+  let sel = null;
+  if (text) try { sel = [el.selectionStart, el.selectionEnd]; } catch {}
+  return {
+    typed: text ? { value: el.value, was: el.defaultValue, sel } : null,
+    scroll: new Map(scrollKeys().filter(([, e]) => e.scrollTop || e.scrollLeft).map(([k, e]) => [k, [e.scrollTop, e.scrollLeft]])),
+    entrances: ENTRANCES.map((s) => app.querySelectorAll(s).length),
+    focusInApp: !el || el === document.body || app.contains(el),
+  };
+}
+
+function restoreView(view) {
+  // Windows stack in the order they were opened, whatever their order in the markup.
+  const before = dialogStack;
+  const open = Object.keys(DIALOGS).filter((k) => app.querySelector(DIALOGS[k].sel));
+  const added = open.filter((k) => !before.some((d) => d.key === k));
+  dialogStack = [...before.filter((d) => open.includes(d.key)), ...added.map((key) => ({ key, opener: wantFocus }))];
+  const top = dialogStack.at(-1);
+  for (const child of app.children) child.inert = !!top;
+  for (const d of dialogStack) {
+    const box = app.querySelector(DIALOGS[d.key].sel);
+    const overlay = box.closest(".overlay");
+    box.tabIndex = -1;
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const h = box.querySelector("h3");
+    if (h) { h.id ||= "dlg-" + d.key; box.setAttribute("aria-labelledby", h.id); }
+    if (!added.includes(d.key)) overlay.classList.add("settled");
+    overlay.inert = d !== top;
+    if (dialogStack.length > 1) app.append(overlay);
+  }
+  // Entrance animations play once, not on every rebuild.
+  ENTRANCES.forEach((s, i) => {
+    const els = app.querySelectorAll(s);
+    if (els.length <= view.entrances[i]) els.forEach((e) => e.classList.add("settled"));
+  });
+
+  if (view.focusInApp) {
+    const box = top && app.querySelector(DIALOGS[top.key].sel);
+    const closed = before.filter((d) => !open.includes(d.key)).at(-1);
+    let target = null;
+    if (top && added.includes(top.key)) {
+      wantFocus = null;
+      target = (DIALOGS[top.key].focus && box.querySelector(DIALOGS[top.key].focus)) || box;
+    } else {
+      target = findKey(wantFocus) || (closed && findKey(closed.opener));
+      if (!target || target.disabled || target.closest("[inert]")) target = box || null;
+      else if (view.typed && target.defaultValue === view.typed.was && target.value !== view.typed.value) {
+        // Text the app hasn't taken yet (it reads some fields only when you leave them).
+        const typed = (target.value = view.typed.value);
+        target.addEventListener("blur", () => { if (target.isConnected && target.value === typed) target.dispatchEvent(new Event("change")); }, { once: true });
+      }
+    }
+    if (target && target !== document.activeElement) {
+      target.focus({ preventScroll: true });
+      if (view.typed?.sel && target.value === view.typed.value) try { target.setSelectionRange(...view.typed.sel); } catch {}
+    }
+  }
+  for (const [k, el] of scrollKeys()) {
+    const at = view.scroll.get(k);
+    if (at) [el.scrollTop, el.scrollLeft] = at;
+  }
+}
+// The person moved on by mouse: don't pull focus back to the control they left.
+window.addEventListener("pointerdown", (e) => {
+  wantFocus = null;
+  if (e.target.closest?.("select")) return; // its popup may swallow the mouse up
+  pointerHeld = true;
+  clearTimeout(pointerTimer);
+  pointerTimer = setTimeout(releasePointer, 800); // never hold updates back for long
+}, true);
+for (const evt of ["pointerup", "pointercancel", "blur"]) window.addEventListener(evt, (e) => {
+  if (evt === "blur" && e.target !== window) return;
+  pointerHeld = false;
+  setTimeout(releasePointer, 0); // after the click itself has been handled
+}, true);
+function releasePointer() {
+  clearTimeout(pointerTimer);
+  pointerHeld = false;
+  if (renderPending) render();
 }
 
 function renderTabs() {
@@ -4304,7 +4525,7 @@ function renderTabs() {
   return `<div class="tabs">${jobs
     .map((j) => {
       const on = j.id === activeId ? " active" : "";
-      return `<div class="tab${on}"><button data-open="${j.id}">${escapeHtml(j.name)}</button><button class="close" data-close="${j.id}" aria-label="Close">×</button></div>`;
+      return `<div class="tab${on}"><button data-open="${j.id}">${escapeHtml(j.name)}</button><button class="close" data-close="${j.id}" aria-label="Close ${escapeHtml(j.name)}">×</button></div>`;
     })
     .join("")}<button class="btn btn-secondary" data-action="pick">Add archive</button>${
       ready
@@ -4348,8 +4569,8 @@ function renderJob(job) {
       job.files.length
         ? `<section class="workspace">
             <div class="card">
-              <div class="toolbar"><input data-search placeholder="Search files" value="${escapeHtml(query)}" /></div>
-              <div class="tree">${tree.length ? renderTree(tree) : `<div class="preview-empty">No files match.</div>`}</div>
+              <div class="toolbar"><input data-search aria-label="Search files in this archive" placeholder="Search files" value="${escapeHtml(query)}" /></div>
+              <div class="tree" data-scroll="${escapeHtml(job.id)}">${tree.length ? renderTree(tree) : `<div class="preview-empty">No files match.</div>`}</div>
             </div>
             <div class="card" id="preview">${renderPreview(selected)}</div>
           </section>`
@@ -4588,24 +4809,23 @@ window.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
   const k = e.key.toLowerCase();
+  if (e.key === "Escape") {
+    // Escape in a filled search box clears it (built into the box); otherwise it closes the front window.
+    if (document.activeElement?.type === "search" && document.activeElement.value) return;
+    const top = dialogStack.at(-1);
+    if (top) { e.preventDefault(); DIALOGS[top.key].close(); }
+    return;
+  }
   if (mod && k === "o") { e.preventDefault(); pickAny(); return; }
   if (!N.IS_DESKTOP) return;
-  if (mod && k === ",") { e.preventDefault(); settingsOpen = true; render(); }
+  if (mod && k === ",") { e.preventDefault(); openSettings(); }
   else if (mod && k === "l") { e.preventDefault(); openLibrary(); }
-  else if (mod && k === "m") { e.preventDefault(); openMods(); }
+  else if (mod && k === "m") { e.preventDefault(); if (!modsView) openMods(); }
   else if (mod && k === "d") { e.preventDefault(); pickDlc().catch((err) => toast(String(err))); }
   else if (mod && k === "g") { e.preventDefault(); openGod(); }
   else if (mod && e.shiftKey && k === "x" && N.IS_DESKTOP) { e.preventDefault(); openXbox(); }
   else if (mod && k === "n" && nativeOk) { e.preventDefault(); openComposer(); }
   else if (!mod && e.key === "?" && !typing) { shortcutsOpen = true; render(); }
-  else if (e.key === "Escape") {
-    if (shortcutsOpen) { shortcutsOpen = false; render(); }
-    else if (folderConfirm) { folderConfirm = null; render(); }
-    else if (modsView) { modsView = null; render(); }
-    else if (xboxView && !xboxView.sends.some((s) => s.running)) { xboxView = null; render(); }
-    else if (libraryView) closeLibrary();
-    else if (settingsOpen) { settingsOpen = false; confirmDelIso = false; foundRoots = null; render(); }
-  }
 });
 ["dragenter", "dragover", "dragleave", "drop"].forEach((evt) =>
   window.addEventListener(evt, (e) => {
@@ -4628,8 +4848,12 @@ window.addEventListener("keydown", (e) => {
 
 async function initDesktop() {
   if (!N.IS_DESKTOP) return;
+  // Drops can arrive before the 7-Zip check below is back: hold them, or they'd be opened with the
+  // slower in-page engines as if 7-Zip were missing.
+  let engineKnown;
+  const engineChecked = new Promise((r) => { engineKnown = r; });
   const dropReady = N.beginNativeDrop(
-    (paths) => addPaths(paths),
+    (paths) => engineChecked.then(() => addPaths(paths)),
     (on) => document.querySelector(".drop")?.classList.toggle("dragging", on)
   );
   const eventsReady = N.initNativeEvents({ onPathGrantRefused: toast });
@@ -4638,6 +4862,7 @@ async function initDesktop() {
   } catch {
     nativeOk = false;
   }
+  engineKnown();
   await eventsReady;
   await dropReady;
   await refreshLibraryGrants();
