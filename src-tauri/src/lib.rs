@@ -1526,16 +1526,14 @@ fn preflight_local(
     grants: State<'_, safecopy::Grants>,
     dest: String,
     paths: Vec<String>,
-    list_cap: Option<u64>,
     auto_iso: Option<String>,
 ) -> Result<preflight::PreflightReport, String> {
-    let cap = list_cap.unwrap_or(64 << 20);
     let pbs: Vec<PathBuf> = paths
         .iter()
         .map(|p| grants.check(p))
         .collect::<Result<Vec<_>, _>>()?;
     let dest = grants.check_dest_beside(&dest, &pbs)?;
-    let need = preflight::estimate_local_need(&pbs).min(cap);
+    let need = preflight::estimate_local_need(&pbs);
     let fat_blocks = preflight::fat_blocks(
         &dest,
         &pbs,

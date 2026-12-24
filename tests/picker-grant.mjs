@@ -51,6 +51,16 @@ try {
   await invoke("pick_path", { kind: "files" });
   const pre = await invoke("preflight_local", { dest: beside, paths: [beside + "/plain.7z"], autoIso: "off" });
   check("preflight runs for the folder next to a picked archive", !!pre.ok && Array.isArray(pre.ok.issues), JSON.stringify(pre));
+  // A sparse file far bigger than the drive: the page must hear about it, but not be blocked.
+  const huge = beside + "/huge.7z";
+  fs.closeSync(fs.openSync(huge, "w"));
+  try {
+    fs.truncateSync(huge, 8 * 2 ** 40);
+    await p.evaluate((f) => { window.__TEST.pick = [f]; }, huge);
+    await invoke("pick_path", { kind: "files" });
+    const big = await invoke("preflight_local", { dest: beside, paths: [huge], autoIso: "off" });
+    check("preflight warns when the queue is bigger than the free space", !!big.ok?.ok && big.ok.issues.some((i) => i.level === "warn" && /may not fit/.test(i.text)), JSON.stringify(big));
+  } finally { fs.rmSync(huge, { force: true }); }
   check("preflight refuses any other folder", !!(await invoke("preflight_local", { dest: other, paths: [beside + "/plain.7z"] })).err);
   const ext = (dest) => invoke("extract_archive", { id: "pg" + Date.now(), path: beside + "/plain.7z", dest, collision: "number", layout: "folder", skipJunk: true });
   check("extract next to a picked archive works", !!(await ext(beside)).ok);

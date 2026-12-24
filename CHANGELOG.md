@@ -34,6 +34,7 @@
 - Archives picked with the file dialog get the free-space and FAT32 check again when you extract next to the archive.
 - When you pick one disc of a multi-disc game, the other discs found next to it can be added again. Unpack gets access to just those ISO files, for that session.
 - Files dropped on the window while Unpack is still starting are no longer lost or opened with the slower built-in engine.
+- The free-space check before extracting now counts everything in the queue and warns you if it may not fit. It used to count 64 MB at most, so it almost never warned.
 - I moved inline `style=` attributes in my HTML strings into CSS classes and removed Tauri's `dangerousDisableAssetCspModification` entry for `style-src`.
 
 ## 1.7.3
