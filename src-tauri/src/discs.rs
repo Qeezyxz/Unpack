@@ -326,6 +326,17 @@ pub fn disc_status(
     DiscStatus { title_id, disc: my_disc, count, slots, missing, line }
 }
 
+/// Let the page use the discs that `disc_status` found next to an ISO the user picked. Picking one
+/// file grants only that file, so without this the "convert them together" offer would be refused.
+/// Session-only, and only those exact ISO files: never their folder.
+pub fn grant_found_discs(st: &DiscStatus, grants: &crate::safecopy::Grants) {
+    for s in st.slots.iter().filter(|s| s.state == "next_to_it") {
+        if let Some(p) = &s.path {
+            grants.grant_session(Path::new(p));
+        }
+    }
+}
+
 // ---------- session registry of output folders ----------
 
 const TTL: Duration = Duration::from_secs(12 * 3600);

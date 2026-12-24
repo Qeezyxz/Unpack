@@ -1369,9 +1369,13 @@ async fn iso_disc_status(
         .take(256)
         .map(|n| archive_display_name(&n))
         .collect();
-    tauri::async_runtime::spawn_blocking(move || discs::disc_status(&p, &q, &ex, dest.as_deref()))
-        .await
-        .map_err(|e| e.to_string())
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        discs::disc_status(&p, &q, &ex, dest.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    discs::grant_found_discs(&st, &grants);
+    Ok(st)
 }
 
 /// Just the file name of an archive path (never opened; used for name matching only).

@@ -13,7 +13,7 @@ Every Tauri `invoke` that reads or writes user filesystem paths must go through 
 | `create_archive` | `sources[]`, `out_file` | each source `check`; `check_or_parent` on output | e2e composer |
 | `iso_info` | `path` | `grants.check` | `ipc-gates.mjs` |
 | `iso_companions` | `path` | `grants.check` | e2e GOD |
-| `iso_disc_status` | `path`, optional `dest`, lists | `check` / filter | e2e GOD |
+| `iso_disc_status` | `path`, optional `dest`, lists | `check` / filter; session-grants the same-game ISO files it finds next to `path` | `picker-grant.mjs` |
 | `iso_to_god` | `path`, `dest` | `check` both | e2e GOD |
 | `iso_to_xex` | `path`, `dest` | `check` both | e2e |
 | `god_verify_only` | `path` | `grants.check` | `ipc-gates.mjs` |

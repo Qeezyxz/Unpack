@@ -276,7 +276,7 @@ fn extra(
                 .iter()
                 .map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n).to_string())
                 .collect();
-            Ok(serde_json::to_value(unpack_lib::discs::disc_status(
+            let st = unpack_lib::discs::disc_status(
                 &p,
                 &q,
                 &ex,
@@ -284,8 +284,9 @@ fn extra(
                     .as_str()
                     .and_then(|d| GRANTS.check(d).ok())
                     .as_deref(),
-            ))
-            .unwrap())
+            );
+            unpack_lib::discs::grant_found_discs(&st, &GRANTS);
+            Ok(serde_json::to_value(st).unwrap())
         }
         "iso_companions" => {
             let p = GRANTS.check(a["path"].as_str().unwrap_or(""))?;
@@ -345,6 +346,7 @@ fn extra(
         }
         "__discord_calls" => Ok(Value::Array(DISCORD.lock().unwrap().clone())),
         "iso_to_god" => {
+            let path = GRANTS.check(a["path"].as_str().unwrap_or(""))?;
             let id = a["id"].as_str().unwrap().to_string();
             jobs.register(&id);
             let mut cb = |p: u32, f: &str| {
@@ -352,7 +354,6 @@ fn extra(
                     json!({"event":"job-progress","payload":{"id": id, "percent": p, "file": f}}),
                 );
             };
-            let path = PathBuf::from(a["path"].as_str().unwrap());
             // Same rule as the app (lib.rs iso_to_god): dest must be a folder the user picked.
             let dest = match GRANTS.check(a["dest"].as_str().unwrap_or("")) {
                 Ok(d) => d,
@@ -373,6 +374,7 @@ fn extra(
             r.map(|v| serde_json::to_value(v).unwrap())
         }
         "iso_to_xex" => {
+            let path = GRANTS.check(a["path"].as_str().unwrap_or(""))?;
             let id = a["id"].as_str().unwrap().to_string();
             jobs.register(&id);
             let mut cb = |p: u32, f: &str| {
@@ -380,7 +382,6 @@ fn extra(
                     json!({"event":"job-progress","payload":{"id": id, "percent": p, "file": f}}),
                 );
             };
-            let path = PathBuf::from(a["path"].as_str().unwrap());
             let dest = match GRANTS.check(a["dest"].as_str().unwrap_or("")) {
                 Ok(d) => d,
                 Err(e) => {
