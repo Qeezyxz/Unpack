@@ -20,8 +20,9 @@
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   };
+  const cursorReady = bootstrapEventsCursor();
   const pollEvents = async () => {
-    await bootstrapEventsCursor();
+    await cursorReady;
     if (since === null) return;
     for (;;) {
       try {
@@ -48,6 +49,7 @@
   let webviewDragDropCb = null;
   window.__TEST = { pick: [], folder: null, save: null, drop: null, calls: [], version: "1.7.4" };
   window.__TEST.drop = async (paths) => {
+    await cursorReady; // the cursor starts at "now", so an earlier drop event would be skipped
     await fetch("/invoke/__test_simulate_native_drop", { method: "POST", body: JSON.stringify({ paths }) });
     webviewDragDropCb?.({ payload: { type: "drop" } });
   };

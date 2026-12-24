@@ -29,6 +29,13 @@ fn main() {
     let events: Arc<Mutex<Vec<Value>>> = Default::default();
     let jobs = Jobs::default();
     let exe = archive::find_7za().expect("7za");
+    // tiny_http can queue a new connection behind a worker that another open connection still holds, and
+    // then a page load or the event poll hangs. Any later connection gets the queue moving again.
+    let nudge = format!("127.0.0.1:{port}");
+    std::thread::spawn(move || loop {
+        let _ = std::net::TcpStream::connect(&nudge);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
     eprintln!("bridge on http://127.0.0.1:{port}");
     for mut req in server.incoming_requests() {
         let url = req.url().to_string();
