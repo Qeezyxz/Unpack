@@ -53,6 +53,8 @@ const jobsDone = () => p.waitForFunction(() => { const r = [...document.querySel
 await p.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "load" });
 await wait(900);
 const useDest = async (dir, auto) => {
+  // The destination is set through localStorage, not the picker, so grant it like a pick would.
+  await fetch(`http://127.0.0.1:${PORT}/invoke/__test_grant`, { method: "POST", body: JSON.stringify({ paths: [dir] }) });
   await p.evaluate((o, a) => { localStorage.setItem("unpack.autoIso", a); localStorage.setItem("unpack.destMode", "folder"); localStorage.setItem("unpack.destPath", o); }, dir, auto);
   await p.reload({ waitUntil: "load" });
   await wait(900);
