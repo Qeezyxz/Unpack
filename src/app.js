@@ -944,7 +944,12 @@ async function extractNative(job, opts = {}) {
     const code = N.errCode(err);
     if (code === "PASSWORD_REQUIRED" || code === "WRONG_PASSWORD") {
       off();
-      if (await askPasswordNative(job, code === "WRONG_PASSWORD" || !!job.password)) return extractNative(job, { ...opts, dest });
+      const pw = await askPasswordNative(job, code === "WRONG_PASSWORD" || !!job.password);
+      if (pw) {
+        job.phase = "ready"; // still "saving" from this try, which would make the next one return at once
+        return extractNative(job, { ...opts, dest });
+      }
+      onJobDone?.(job, layout, opts);
       return;
     }
     job.progress = 0;
@@ -1135,6 +1140,7 @@ const SUMMARY_ART = `<svg viewBox="0 0 64 64" width="56" height="56" aria-hidden
 
 // ---- Library: games found in the library folders, with DLC/TU counts and Copy to USB ----
 let libraryView = null; // { loading, games, copying: {path: {...}} }
+const libCopies = {}; // Copy to USB by game path; kept while the Library is closed, so a running copy stays visible
 function tileColor(tid) {
   let h = 0;
   for (const c of tid) h = (h * 31 + c.charCodeAt(0)) % 360;
@@ -1295,6 +1301,7 @@ async function openLibrary(forceFresh = false) {
   if (N.IS_DESKTOP) await refreshLibraryGrants();
   if (forceFresh && N.IS_DESKTOP) N.invoke("library_cover_reset").catch(() => {}); // Refresh retries covers that failed before
   const scanId = uid();
+  for (const [path, c] of Object.entries(libCopies)) if (c.done || c.error) delete libCopies[path];
   libraryView = {
     loading: true,
     scanId,
@@ -1303,7 +1310,7 @@ async function openLibrary(forceFresh = false) {
     allGames: [],
     stale: false,
     scannedAt: 0,
-    copying: {},
+    copying: libCopies,
     q: N.settings.libQuery,
     sort: N.settings.libSort,
     filterKind: N.settings.libFilterKind,
@@ -1337,6 +1344,7 @@ async function openLibrary(forceFresh = false) {
   });
   try {
     const idx = await Promise.race([libraryIndex(libs, maxAge, scanId), timeout]);
+    if (libraryView?.scanId !== scanId) return; // closed or scanned again meanwhile
     libraryView.allGames = idx.games || [];
     libraryView.stale = !!idx.stale;
     libraryView.scannedAt = idx.scanned_at || 0;
@@ -1352,7 +1360,10 @@ async function openLibrary(forceFresh = false) {
     const cancelled = N.errCode(e) === "CANCELLED";
     if (libraryView?.scanId === scanId) toast(timedOut ? LIB_TIMED_OUT : cancelled ? "Library scan cancelled." : String(e));
     // After Cancel or the timeout, don't start an uncancellable full scan as a fallback.
-    if (!timedOut && !cancelled && libraryView?.scanId === scanId) libraryView.allGames = await N.invoke("library_scan", { libraries: libs }).catch(() => []);
+    if (!timedOut && !cancelled && libraryView?.scanId === scanId) {
+      const games = await N.invoke("library_scan", { libraries: libs }).catch(() => []);
+      if (libraryView?.scanId === scanId) libraryView.allGames = games;
+    }
   } finally {
     clearTimeout(timer);
     offProgress();
@@ -1393,7 +1404,7 @@ function renderLibrary() {
           <span>${escapeHtml(g.title_id)} · ${g.size_approx ? "about " : ""}${formatBytes(g.game_size)} · <span class="pill">${escapeHtml(libraryKindLabel(g.kind))}</span></span>
           <span><span class="pill">${g.dlc_count} DLC</span> ${g.dlc_count ? formatBytes(g.dlc_size) : ""} ${g.tu_count ? `<span class="pill">${g.tu_count} TU</span>` : ""}</span>
           ${c ? `<div class="qbar"><div data-job-bar="${escapeHtml(c.id)}" class="qbar-fill"></div></div><span class="${c.error ? "danger" : ""}" data-job-status="${escapeHtml(c.id)}">${escapeHtml(c.error || c.status)}</span>` : ""}
-          <div class="actions"><button class="btn btn-quiet btn-sm" data-lib-show="${i}" type="button" aria-label="Show ${escapeHtml(g.name)} in Explorer" title="Show this game's folder in Explorer">Show</button><button class="btn btn-secondary btn-sm" data-lib-usb="${i}" type="button" aria-label="Copy to USB: ${escapeHtml(g.name)}" title="Copy the game with its DLC and title updates to a USB drive's Content folder" ${c && !c.done && !c.error ? "disabled" : ""}>${icon("out")} Copy to USB…</button>${N.IS_DESKTOP ? `<button class="btn btn-secondary btn-sm" data-lib-xbox="${i}" type="button" aria-label="Send to Xbox: ${escapeHtml(g.name)}" title="Send this game to your Xbox over WiFi / LAN (FTP)">${SV(16, 16, ICONS.xbox)} Send to Xbox</button>` : ""}</div>
+          <div class="actions">${c && !c.done && !c.error ? `<button class="btn btn-quiet btn-sm" data-lib-copy-cancel="${i}" type="button" aria-label="Cancel copy: ${escapeHtml(g.name)}">Cancel copy</button>` : ""}<button class="btn btn-quiet btn-sm" data-lib-show="${i}" type="button" aria-label="Show ${escapeHtml(g.name)} in Explorer" title="Show this game's folder in Explorer">Show</button><button class="btn btn-secondary btn-sm" data-lib-usb="${i}" type="button" aria-label="Copy to USB: ${escapeHtml(g.name)}" title="Copy the game with its DLC and title updates to a USB drive's Content folder" ${c && !c.done && !c.error ? "disabled" : ""}>${icon("out")} Copy to USB…</button>${N.IS_DESKTOP ? `<button class="btn btn-secondary btn-sm" data-lib-xbox="${i}" type="button" aria-label="Send to Xbox: ${escapeHtml(g.name)}" title="Send this game to your Xbox over WiFi / LAN (FTP)">${SV(16, 16, ICONS.xbox)} Send to Xbox</button>` : ""}</div>
         </div></div>`; }).join("")}</div>`}`;
   return `<div class="overlay" data-lib-overlay><div class="dialog dialog-xl" data-library role="dialog" aria-modal="true" aria-labelledby="lib-h">
     <h3 id="lib-h">${icon("disc")} Library <span class="meta meta-h">${L.allGames.length ? (L.games.length < L.allGames.length ? L.games.length + " of " : "") + L.allGames.length + " game" + (L.allGames.length === 1 ? "" : "s") : ""}</span></h3>
@@ -1406,8 +1417,10 @@ function renderLibrary() {
 async function copyGameToUsb(g) {
   const target = await N.pickFolder("Pick the USB drive (its top folder). The game goes into Content\\0000000000000000.");
   if (!target) return;
+  const running = libCopies[g.path];
+  if (running && !running.done && !running.error) return;
   const c = { id: uid(), progress: 0, status: "Checking space…", error: "", done: false };
-  libraryView.copying[g.path] = c;
+  libCopies[g.path] = c;
   render();
   const off = N.onJobProgress(c.id, (p) => { c.progress = p.percent; c.status = `Copying ${p.percent}% · ${p.file}`; paintJob(c); });
   try {
@@ -1417,8 +1430,13 @@ async function copyGameToUsb(g) {
     addHistory({ name: g.name, source: g.path, output: r.dest, result: "created", label: "Copied to USB" });
     notifyDone("Unpack — copied to USB", g.name);
   } catch (err) {
-    c.error = friendlyError(err);
-    showError(`${g.name}: ${c.error}`);
+    if (N.errCode(err) === "CANCELLED") {
+      c.progress = 0; c.done = true;
+      c.status = "Cancelled. Files already copied are kept, so copying again continues from there.";
+    } else {
+      c.error = friendlyError(err);
+      showError(`${g.name}: ${c.error}`);
+    }
   } finally { off(); render(); }
 }
 function bindFolderConfirm() {
@@ -1445,6 +1463,7 @@ function bindLibrary() {
   app.querySelector("[data-lib-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
   root.querySelectorAll("[data-lib-show]").forEach((b) => b.addEventListener("click", () => { const g = libraryView.games[+b.dataset.libShow]; window.__TAURI__.opener?.revealItemInDir(g.path).catch((e) => toast(String(e))); }));
   root.querySelectorAll("[data-lib-usb]").forEach((b) => b.addEventListener("click", () => copyGameToUsb(libraryView.games[+b.dataset.libUsb])));
+  root.querySelectorAll("[data-lib-copy-cancel]").forEach((b) => b.addEventListener("click", () => { const c = libCopies[libraryView.games[+b.dataset.libCopyCancel]?.path]; if (c) N.invoke("cancel_job", { id: c.id }).catch(() => {}); }));
   root.querySelectorAll("[data-lib-xbox]").forEach((b) => b.addEventListener("click", () => sendGameToXbox(libraryView.games[+b.dataset.libXbox])));
 }
 
