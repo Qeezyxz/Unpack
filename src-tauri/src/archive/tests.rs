@@ -2107,7 +2107,7 @@ fn r26_stale_staging_is_swept_or_reported() {
         std::os::unix::fs::symlink(d.join("target.lock"), d.join(".unpack-tmp-link.lock")).unwrap();
     }
     let mut w = vec![];
-    sweep_stale_staging(d, &d.join(".unpack-tmp-own"), &mut w);
+    sweep_stale_staging(d, &d.join(".unpack-tmp-own"), STAGING_PREFIX, &mut w);
     assert!(!d.join(".unpack-tmp-dead").exists() && !d.join(".unpack-tmp-dead.lock").exists());
     assert!(!d.join(".unpack-tmp-orphan.lock").exists());
     assert!(d.join(".unpack-tmp-busy/sub/f").exists() && d.join(".unpack-tmp-busy.lock").exists(), "in use: untouched");

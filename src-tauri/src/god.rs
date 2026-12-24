@@ -410,20 +410,10 @@ fn convert_opts(
     }
     // Build the whole package in a private temp folder inside dest_dir (same drive, so the
     // final step is a rename). A cancelled or failed re-convert never touches the previous output.
-    let tmp_base = dest_dir.join(format!(
-        ".unpack-god-tmp-{}",
-        crate::archive::safe_segment(job_id)
-    ));
-    if tmp_base.exists() {
-        let _ = fs::remove_dir_all(&tmp_base);
-    }
-    struct TmpGuard(std::path::PathBuf);
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _tmp_guard = TmpGuard(tmp_base.clone());
+    // One a killed run left here (several GB, hidden) is cleaned up on the way. Folders from versions
+    // before 1.7.4 have no lock to prove they are abandoned, so those are left alone.
+    let (tmp_base, _tmp_guard) =
+        crate::archive::work_dir(dest_dir, crate::archive::GOD_WORK_PREFIX, job_id, &mut vec![])?;
     let layout = god::FileLayout::new(&tmp_base, &exe_info, content_type);
     let data_dir = layout.data_dir_path();
     fs::create_dir_all(&data_dir).map_err(ioerr("Cannot create output folder"))?;
@@ -1037,8 +1027,10 @@ pub fn convert_registered(
         );
     }
     progress(0, "Verifying GOD data before deleting the ISO");
-    if let Err(e) = deep_verify_output(&r, &path, progress) {
-        return Err(format!("{e}. The ISO was kept."));
+    match deep_verify_output(&r, &path, progress, &|| jobs.is_cancelled(job_id)) {
+        Err(e) if e == ERR_CANCELLED => return keep("ISO kept: cancelled.", out),
+        Err(e) => return Err(format!("{e}. The ISO was kept.")),
+        Ok(()) => {}
     }
     if jobs.is_cancelled(job_id) {
         return keep("ISO kept: cancelled.", out);
@@ -1068,6 +1060,10 @@ pub fn convert_registered(
             }
         }
     }
+    // The game must really be on the drive, not in Windows' write cache, before its source goes.
+    if let Err(e) = crate::archive::sync_tree(Path::new(&r.output)) {
+        return keep(&format!("ISO kept: couldn't make sure the game is fully written ({e})."), out);
+    }
     match fs::remove_file(&path) {
         Ok(()) => {
             out.iso_deleted = true;
@@ -1087,6 +1083,7 @@ pub fn deep_verify_output(
     r: &GodResult,
     iso_path: &Path,
     progress: &mut dyn FnMut(u32, &str),
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let f = File::open(iso_path).map_err(|e| format!("Cannot open ISO: {e}"))?;
     let iso_len = f.metadata().map_err(|e| e.to_string())?.len();
@@ -1095,7 +1092,7 @@ pub fn deep_verify_output(
     let base = Path::new(&r.output).parent().ok_or("bad output path")?;
     let layout = god::FileLayout::new(base, &title.execution_info, title.content_type);
     let root_offset = src.volume_descriptor.root_offset;
-    deep_verify_with(&layout, r.parts, iso_len, root_offset, progress)?;
+    deep_verify_with(&layout, r.parts, iso_len, root_offset, progress, cancelled)?;
     // Header, byte for byte against the one iso2god would write for these inputs
     // (title ID, title text, block/part counts, content type, media ID, header SHA-1, …).
     let block_count = src.get_max_used_prefix_size().div_ceil(god::BLOCK_SIZE);
@@ -1135,7 +1132,7 @@ pub fn deep_verify(
     iso_len: u64,
     root_offset: u64,
 ) -> Result<(), String> {
-    deep_verify_with(layout, part_count, iso_len, root_offset, &mut |_, _| {})
+    deep_verify_with(layout, part_count, iso_len, root_offset, &mut |_, _| {}, &|| false)
 }
 
 fn deep_verify_with(
@@ -1144,6 +1141,7 @@ fn deep_verify_with(
     iso_len: u64,
     root_offset: u64,
     progress: &mut dyn FnMut(u32, &str),
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     use sha1::{Digest, Sha1};
     use std::io::Read;
@@ -1153,6 +1151,9 @@ fn deep_verify_with(
     let bs = god::BLOCK_SIZE as usize;
     let mut blk = vec![0u8; bs];
     for i in 0..part_count {
+        if cancelled() {
+            return Err(ERR_CANCELLED.into());
+        }
         progress(
             ((i * 100) / part_count.max(1)) as u32,
             &format!("Verifying GOD data, part {}/{part_count}", i + 1),
@@ -1195,43 +1196,95 @@ fn deep_verify_with(
     Ok(())
 }
 
+/// Data bytes held by a GOD part file of `len` bytes: `len` = master hash block + one hash block
+/// per started sub-part + data. None if no amount of data gives that length.
+fn part_data_len(len: u64) -> Option<u64> {
+    let rest = len.checked_sub(god::BLOCK_SIZE)?;
+    let full = god::BLOCK_SIZE + god::SUBPART_SIZE;
+    let tail = rest % full;
+    let data = (rest / full) * god::SUBPART_SIZE + tail.saturating_sub(god::BLOCK_SIZE);
+    (data > 0 && data <= god::BLOCKS_PER_PART * god::BLOCK_SIZE && (tail == 0 || tail > god::BLOCK_SIZE))
+        .then_some(data)
+}
+
+/// Check one package on disk (`header` + `<header>.data`) without its ISO: every part is there with a
+/// possible size, the hash lists are chained, and the header belongs to them.
+fn verify_package_on_disk(header: &Path) -> Result<(), String> {
+    let name = header.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let hdr = fs::read(header).map_err(|e| format!("{name}: the header can't be read ({e})"))?;
+    if !(hdr.starts_with(b"LIVE") || hdr.starts_with(b"CON ") || hdr.starts_with(b"PIRS")) || hdr.len() < 0x3a8 {
+        return Err(format!("{name} isn't a GOD header"));
+    }
+    let count = u32::from_le_bytes([hdr[0x3a0], hdr[0x3a1], hdr[0x3a2], hdr[0x3a3]]) as u64;
+    if count == 0 {
+        return Err(format!("{name}: the header reports zero data parts"));
+    }
+    let data = header.with_file_name(format!("{name}.data"));
+    let mut lists = vec![];
+    for i in 0..count {
+        let p = data.join(format!("Data{i:04}"));
+        let len = fs::metadata(&p).map_err(|e| format!("{name}: Data{i:04} is missing ({e})"))?.len();
+        let full = god::BLOCKS_PER_PART * god::BLOCK_SIZE;
+        match part_data_len(len) {
+            Some(d) if d == full || i + 1 == count => {}
+            _ => return Err(format!("{name}: Data{i:04} has the wrong size ({len} bytes); it may be cut off")),
+        }
+        let f = File::open(&p).map_err(|e| format!("{name}: Data{i:04} can't be read ({e})"))?;
+        let list = god::HashList::read(f).map_err(|e| format!("{name}: Data{i:04} can't be read ({e})"))?;
+        lists.push((list.digest(), *list.bytes()));
+    }
+    for (i, w) in lists.windows(2).enumerate() {
+        if !w[0].1.windows(20).any(|x| x == w[1].0) {
+            return Err(format!("{name}: the hash chain is broken between Data{i:04} and Data{:04}", i + 1));
+        }
+    }
+    if hdr[0x37d..0x37d + 20] != lists[0].0 {
+        return Err(format!("{name}: the header's hash doesn't match Data0000"));
+    }
+    Ok(())
+}
+
+/// Read-only GOD check for an existing `<TitleID>` folder (no ISO required): every package (one per
+/// disc) in `00007000` and, for original Xbox games, `00005000`.
+pub fn verify_readonly_folder(tid_dir: &Path) -> Result<String, String> {
+    const PICK: &str = "Pick the game's TitleID folder (the one with 00007000 inside).";
+    let tid = tid_dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if !crate::contentdir::is_id8(&tid) {
+        return Err(PICK.into());
+    }
+    let mut headers = std::collections::BTreeSet::new();
+    let mut bad = vec![];
+    for ct in ["00007000", "00005000"] {
+        let Ok(rd) = fs::read_dir(tid_dir.join(ct)) else { continue };
+        for e in rd {
+            let p = e.map_err(|e| format!("Cannot read {}: {e}", tid_dir.join(ct).display()))?.path();
+            let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if crate::contentdir::is_id8(&n) && p.is_file() {
+                headers.insert(p);
+            } else if n.len() == 13 && n.to_ascii_lowercase().ends_with(".data") && crate::contentdir::is_id8(&n[..8]) && !p.with_file_name(&n[..8]).is_file() {
+                bad.push(format!("{} has no header file next to it", n));
+            }
+        }
+    }
+    if headers.is_empty() && bad.is_empty() {
+        return Err(format!("No GOD package found in {}. {PICK}", tid_dir.display()));
+    }
+    bad.extend(headers.iter().filter_map(|h| verify_package_on_disk(h).err()));
+    if !bad.is_empty() {
+        return Err(format!("GOD check failed: {}.", bad.join("; ")));
+    }
+    let n = headers.len();
+    Ok(format!(
+        "GOD package{} passed read-only checks (sizes, hash chain, header){}.",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { String::new() } else { format!(" for {n} discs") }
+    ))
+}
+
 /// Swap the finished package in. The previous `.data` folder and header are renamed aside first and
 /// only deleted once the new header is in place; if any step fails, the new data goes back to the
 /// temp folder and the previous package is restored, so there is never a window with new data under
 /// an old header (or no header at all).
-/// Read-only GOD package check for an existing `<TID>` folder (no ISO required).
-pub fn verify_readonly_folder(tid_dir: &Path) -> Result<String, String> {
-    let base = tid_dir
-        .parent()
-        .ok_or("Pick the game's TitleID folder (the one with 00007000 inside).")?;
-    let tid_name = tid_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let tid = u32::from_str_radix(tid_name, 16).map_err(|_| "Folder name isn't a TitleID.")?;
-    let exe = iso2god::executable::TitleExecutionInfo {
-        title_id: tid,
-        media_id: tid,
-        version: 0,
-        base_version: 0,
-        platform: 0,
-        executable_type: 0,
-        disc_number: 0,
-        disc_count: 0,
-    };
-    let layout = god::FileLayout::new(base, &exe, ContentType::GamesOnDemand);
-    let hdr =
-        fs::read(layout.con_header_file_path()).map_err(|e| format!("GOD header missing: {e}"))?;
-    if !hdr.starts_with(b"LIVE") {
-        return Err("GOD header has no LIVE magic.".into());
-    }
-    let part_count = u32::from_le_bytes([hdr[0x3a0], hdr[0x3a1], hdr[0x3a2], hdr[0x3a3]]) as u64;
-    if part_count == 0 {
-        return Err("GOD header reports zero data parts.".into());
-    }
-    let blocks = u32::from_be_bytes([0, hdr[0x392], hdr[0x393], hdr[0x394]]);
-    let iso_len = blocks as u64 * god::BLOCK_SIZE + 0x20;
-    verify_package(&layout, part_count, iso_len, 0x20)?;
-    Ok("GOD package passed read-only checks (sizes, hash chain, header).".into())
-}
-
 fn install(tmp: &god::FileLayout, fin: &god::FileLayout, job_id: &str) -> std::io::Result<()> {
     let (new_data, new_hdr) = (tmp.data_dir_path(), tmp.con_header_file_path());
     let (data, hdr) = (fin.data_dir_path(), fin.con_header_file_path());

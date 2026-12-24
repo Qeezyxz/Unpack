@@ -72,6 +72,8 @@ impl<R: Read + Seek> IsoReader<R> {
         fn rec(dir: &DirectoryTable) -> u64 {
             dir.entries
                 .iter()
+                // an empty file or folder uses no space, and its sector may be anything
+                .filter(|entry| entry.size > 0)
                 .map(|entry| {
                     let mut v = (entry.sector as u64) * SECTOR_SIZE + (entry.size as u64);
                     if let Some(subdir) = &entry.subdirectory {

@@ -779,7 +779,7 @@ fn sync_file(p: &Path) -> std::io::Result<()> {
 }
 
 /// Fsync a file or directory tree so a following rename onto the live name is durable.
-fn sync_tree(p: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_tree(p: &Path) -> std::io::Result<()> {
     let md = fs::symlink_metadata(p)?;
     if md.is_dir() {
         for e in fs::read_dir(p)? {
@@ -1072,7 +1072,7 @@ fn count_files(root: &Path) -> usize {
 /// `<staging>.lock`, created and locked *before* the folder (so a staging folder never exists
 /// without its held lock), holding a signature line. The OS drops the lock when the process
 /// dies, which is how a later run tells an abandoned staging folder from one in use.
-struct StagingGuard(PathBuf, Option<fs::File>);
+pub(crate) struct StagingGuard(PathBuf, Option<fs::File>);
 impl Drop for StagingGuard {
     fn drop(&mut self) {
         if self.0.exists() {
@@ -1086,6 +1086,7 @@ impl Drop for StagingGuard {
 }
 
 const STAGING_PREFIX: &str = ".unpack-tmp-";
+pub(crate) const GOD_WORK_PREFIX: &str = ".unpack-god-tmp-";
 const STAGING_SIG: &str = "unpack-staging v1";
 
 fn lock_path(staging: &Path) -> PathBuf {
@@ -1111,14 +1112,14 @@ fn lock_staging(staging: &Path) -> Option<fs::File> {
 /// is a real folder and its `.lock` is a real file that opens, isn't held by anyone and carries
 /// Unpack's signature. A held lock means a job is using it: left alone silently. Anything else
 /// (no lock, a symlinked or unreadable lock, a foreign signature, a failed removal) is reported.
-fn sweep_stale_staging(parent: &Path, own: &Path, warnings: &mut Vec<String>) {
+fn sweep_stale_staging(parent: &Path, own: &Path, prefix: &str, warnings: &mut Vec<String>) {
     use std::io::Read;
     let Ok(rd) = fs::read_dir(parent) else { return };
     let own_lock = lock_path(own);
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let p = e.path();
-        if !name.starts_with(STAGING_PREFIX) || p == own || p == own_lock {
+        if !name.starts_with(prefix) || p == own || p == own_lock {
             continue;
         }
         let left = |why: &str| {
@@ -1169,6 +1170,35 @@ fn sweep_stale_staging(parent: &Path, own: &Path, warnings: &mut Vec<String>) {
         drop(f);
         let _ = fs::remove_file(&lock);
     }
+}
+
+/// New private work folder `<prefix><job>` in `parent`, with its lock beside it; both go when the
+/// guard drops. Work folders with this prefix that a killed run left there are removed first.
+pub(crate) fn work_dir(
+    parent: &Path,
+    prefix: &str,
+    job_id: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(PathBuf, StagingGuard), String> {
+    // R27 L: the lock comes first (create_new, so never someone else's), then the folder.
+    let base = format!("{prefix}{}", safe_segment(job_id));
+    let (staging, lock) = (0..100)
+        .find_map(|i| {
+            let st = free_name(parent, &if i == 0 { base.clone() } else { format!("{base}-{i}") });
+            if fs::symlink_metadata(lock_path(&st)).is_ok() {
+                return None;
+            }
+            lock_staging(&st).map(|l| (st, Some(l)))
+        })
+        .unwrap_or_else(|| (free_name(parent, &base), None));
+    if let Err(e) = fs::create_dir(&staging) {
+        drop(lock);
+        let _ = fs::remove_file(lock_path(&staging));
+        return Err(format!("Cannot write to {}: {e}", parent.display()));
+    }
+    let guard = StagingGuard(staging.clone(), lock);
+    sweep_stale_staging(parent, &staging, prefix, warnings);
+    Ok((staging, guard))
 }
 
 /// Why this archive can't fit in `parent`, judged from its listing, so a long extraction doesn't
@@ -1260,26 +1290,9 @@ pub fn extract(
         return Err(e);
     }
 
-    // R27 L: the lock comes first (create_new, so never someone else's), then the folder.
     fs::create_dir_all(parent).map_err(|e| format!("Cannot write to {}: {e}", parent.display()))?;
-    let base = format!("{STAGING_PREFIX}{}", safe_segment(job_id));
-    let (staging, lock) = (0..100)
-        .find_map(|i| {
-            let st = free_name(parent, &if i == 0 { base.clone() } else { format!("{base}-{i}") });
-            if fs::symlink_metadata(lock_path(&st)).is_ok() {
-                return None;
-            }
-            lock_staging(&st).map(|l| (st, Some(l)))
-        })
-        .unwrap_or_else(|| (free_name(parent, &base), None));
-    if let Err(e) = fs::create_dir(&staging) {
-        drop(lock);
-        let _ = fs::remove_file(lock_path(&staging));
-        return Err(format!("Cannot write to {}: {e}", parent.display()));
-    }
-    let _guard = StagingGuard(staging.clone(), lock);
     let mut swept = vec![];
-    sweep_stale_staging(parent, &staging, &mut swept);
+    let (staging, _guard) = work_dir(parent, STAGING_PREFIX, job_id, &mut swept)?;
 
     check_password(opts.password)?;
     let had_pw = opts.password.is_some_and(|p| !p.is_empty());

@@ -700,7 +700,7 @@ fn r4m2_header_checked_byte_for_byte() {
     make_iso(&iso, 0x4D53_07E6, 0);
     let out = d.join("o");
     let r = convert(&iso, &out, None, &Jobs::default(), "h", &mut |_, _| {}).unwrap();
-    deep_verify_output(&r, &iso, &mut |_, _| {}).unwrap();
+    deep_verify_output(&r, &iso, &mut |_, _| {}, &|| false).unwrap();
     let hp = fs::read_dir(Path::new(&r.output).join("00007000"))
         .unwrap()
         .flatten()
@@ -712,7 +712,7 @@ fn r4m2_header_checked_byte_for_byte() {
         let mut h = orig.clone();
         h[off] ^= 0x01;
         fs::write(&hp, &h).unwrap();
-        let e = deep_verify_output(&r, &iso, &mut |_, _| {}).unwrap_err();
+        let e = deep_verify_output(&r, &iso, &mut |_, _| {}, &|| false).unwrap_err();
         assert!(e.contains("header"), "0x{off:x}: {e}");
     }
     fs::write(&hp, &orig).unwrap();
@@ -722,9 +722,10 @@ fn r4m2_header_checked_byte_for_byte() {
         if f.starts_with("Verifying") {
             seen = true;
         }
-    })
+    }, &|| false)
     .unwrap();
     assert!(seen);
+    assert_eq!(deep_verify_output(&r, &iso, &mut |_, _| {}, &|| true).unwrap_err(), ERR_CANCELLED);
     fs::remove_dir_all(&d).unwrap();
 }
 
@@ -1297,4 +1298,51 @@ fn r23_l4_content_refuses_linked_title_id_folder() {
     let e = convert_to_dest(&d1, &prof, None, &Jobs::default(), "l4b", &mut |_, _| {}).unwrap_err();
     assert!(e.contains("is a link"), "{e}");
     assert!(names_in(&outside).is_empty());
+}
+
+/// "Verify only": real games have a MediaID that isn't the TitleID, and a last part that isn't a
+/// whole number of blocks.
+#[test]
+fn verify_only_accepts_good_packages_and_names_damage() {
+    let d = tmp("verify-only");
+    let out = d.join("out");
+    let iso = d.join("g.iso");
+    make_iso(&iso, 0x4D53_07E6, 200 * 1024 * 1024);
+    let r = convert(&iso, &out, None, &Jobs::default(), "v1", &mut |_, _| {}).unwrap();
+    assert_eq!(r.parts, 2);
+    let tid = PathBuf::from(&r.output);
+    let ok = verify_readonly_folder(&tid).unwrap();
+    assert!(ok.contains("passed"), "{ok}");
+    // second disc in the same folder is checked too
+    let two = d.join("two.iso");
+    make_iso_files(&two, 0x4D53_07E6, 0x0000_00AB, (2, 2), &[("default.xex", b"2")]);
+    convert(&two, &out, None, &Jobs::default(), "v2", &mut |_, _| {}).unwrap();
+    assert!(verify_readonly_folder(&tid).unwrap().contains("2 discs"));
+    // a cut-off part
+    let part = tid.join("00007000/12345678.data/Data0000");
+    let len = fs::metadata(&part).unwrap().len();
+    File::options().write(true).open(&part).unwrap().set_len(len - 4096).unwrap();
+    let e = verify_readonly_folder(&tid).unwrap_err();
+    assert!(e.contains("12345678") && e.contains("Data0000") && !e.contains("000000AB:"), "{e}");
+    // header gone
+    fs::remove_file(tid.join("00007000/12345678")).unwrap();
+    assert!(verify_readonly_folder(&tid).unwrap_err().contains("no header"));
+    assert!(verify_readonly_folder(&out).unwrap_err().contains("TitleID folder"));
+}
+
+/// Several GB of hidden work folder from a killed convert are removed by the next one; a folder
+/// without Unpack's lock is left alone.
+#[test]
+fn convert_sweeps_its_own_abandoned_work_folder() {
+    let d = tmp("god-sweep");
+    let out = d.join("out");
+    fs::create_dir_all(out.join(".unpack-god-tmp-dead/x")).unwrap();
+    fs::write(out.join(".unpack-god-tmp-dead.lock"), "unpack-staging v1 pid=1\n").unwrap();
+    fs::create_dir_all(out.join(".unpack-god-tmp-nolock")).unwrap();
+    let iso = d.join("g.iso");
+    make_iso(&iso, 0x4D53_07E6, 0);
+    convert(&iso, &out, None, &Jobs::default(), "s", &mut |_, _| {}).unwrap();
+    let mut left: Vec<String> = fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, [".unpack-god-tmp-nolock", "4D5307E6"]);
 }
