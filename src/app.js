@@ -79,12 +79,14 @@ function toast(msg) {
   if (!el) {
     el = document.createElement("div");
     el.className = "toast";
+    el.setAttribute("role", "status");
     document.body.appendChild(el);
   }
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove("show"), 2600);
+  // Long messages (a path, a reason) stay up long enough to read.
+  toast._t = setTimeout(() => el.classList.remove("show"), Math.min(9000, Math.max(2600, String(msg).length * 60)));
 }
 
 // Dismissable notices (queued so two at startup do not overlap).
@@ -647,7 +649,13 @@ function godStatusText(g) {
 
 function paintJob(job) {
   const sel = (attr) => document.querySelectorAll(`[${attr}="${CSS.escape(job.id)}"]`);
-  sel("data-job-bar").forEach((el) => { el.style.width = (job.progress || 0) + "%"; });
+  sel("data-job-bar").forEach((el) => {
+    el.style.width = (job.progress || 0) + "%";
+    const bar = el.parentElement;
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-label", "Progress" + (job.name ? ": " + job.name : ""));
+    bar.setAttribute("aria-valuenow", String(Math.round(job.progress || 0)));
+  });
   sel("data-job-status").forEach((el) => {
     el.textContent = el.dataset.statusKind === "god" ? godStatusText(job) : el.dataset.statusKind === "plain" ? job.status || "" : job.error || job.status || "";
   });
@@ -1385,7 +1393,7 @@ function renderLibrary() {
           <span>${escapeHtml(g.title_id)} · ${g.size_approx ? "about " : ""}${formatBytes(g.game_size)} · <span class="pill">${escapeHtml(libraryKindLabel(g.kind))}</span></span>
           <span><span class="pill">${g.dlc_count} DLC</span> ${g.dlc_count ? formatBytes(g.dlc_size) : ""} ${g.tu_count ? `<span class="pill">${g.tu_count} TU</span>` : ""}</span>
           ${c ? `<div class="qbar"><div data-job-bar="${escapeHtml(c.id)}" class="qbar-fill"></div></div><span class="${c.error ? "danger" : ""}" data-job-status="${escapeHtml(c.id)}">${escapeHtml(c.error || c.status)}</span>` : ""}
-          <div class="actions"><button class="btn btn-quiet btn-sm" data-lib-show="${i}" type="button" title="Show this game's folder in Explorer">Show</button><button class="btn btn-secondary btn-sm" data-lib-usb="${i}" type="button" title="Copy the game with its DLC and title updates to a USB drive's Content folder" ${c && !c.done && !c.error ? "disabled" : ""}>${icon("out")} Copy to USB…</button>${N.IS_DESKTOP ? `<button class="btn btn-secondary btn-sm" data-lib-xbox="${i}" type="button" title="Send this game to your Xbox over WiFi / LAN (FTP)">${SV(16, 16, ICONS.xbox)} Send to Xbox</button>` : ""}</div>
+          <div class="actions"><button class="btn btn-quiet btn-sm" data-lib-show="${i}" type="button" aria-label="Show ${escapeHtml(g.name)} in Explorer" title="Show this game's folder in Explorer">Show</button><button class="btn btn-secondary btn-sm" data-lib-usb="${i}" type="button" aria-label="Copy to USB: ${escapeHtml(g.name)}" title="Copy the game with its DLC and title updates to a USB drive's Content folder" ${c && !c.done && !c.error ? "disabled" : ""}>${icon("out")} Copy to USB…</button>${N.IS_DESKTOP ? `<button class="btn btn-secondary btn-sm" data-lib-xbox="${i}" type="button" aria-label="Send to Xbox: ${escapeHtml(g.name)}" title="Send this game to your Xbox over WiFi / LAN (FTP)">${SV(16, 16, ICONS.xbox)} Send to Xbox</button>` : ""}</div>
         </div></div>`; }).join("")}</div>`}`;
   return `<div class="overlay" data-lib-overlay><div class="dialog dialog-xl" data-library role="dialog" aria-modal="true" aria-labelledby="lib-h">
     <h3 id="lib-h">${icon("disc")} Library <span class="meta meta-h">${L.allGames.length ? (L.games.length < L.allGames.length ? L.games.length + " of " : "") + L.allGames.length + " game" + (L.allGames.length === 1 ? "" : "s") : ""}</span></h3>
@@ -2007,14 +2015,14 @@ function renderMods() {
   const grid = M.loading ? `<div class="preview-empty"><span class="spin">◌</span> Reading headers…</div>`
     : !M.items.length ? `<div class="preview-empty lib-empty">${EMPTY_MODS_ART}<div><strong>No mods added yet</strong><br>Add .xex plugins, CON/LIVE/PIRS packages or folders you already have on this PC.</div></div>`
     : !vis.length ? `<div class="preview-empty">Nothing matches.</div>`
-    : `<div class="mod-grid">${vis.map(([it, i]) => { const g = modGame(it); return `<button class="mod-card${i === M.sel ? " sel" : ""}" data-mod-card="${i}" type="button" title="${escapeHtml(it.path)}">
+    : `<div class="mod-grid">${vis.map(([it, i]) => { const g = modGame(it); return `<button class="mod-card${i === M.sel ? " sel" : ""}" data-mod-card="${i}" type="button" aria-pressed="${i === M.sel}" title="${escapeHtml(it.path)}">
         ${modTile(it)}<strong>${escapeHtml(it.builtin?.name || it.info?.name || N.baseName(it.path))}</strong>
         <span class="meta">${g ? escapeHtml(g.name) : `<span class="warn-text">Which game?</span>`}</span>
         <span><span class="pill">${escapeHtml(TYPE_LABEL[it.info?.kind] || "?")}</span>${g?.how === "guess" ? ` <span class="pill pill-soft">${g.conf}%</span>` : ""}${it.builtin ? ` <span class="pill" data-builtin-pill>Built-in</span>` : ""}${it.copy?.done ? ` <span class="pill ok">copied</span>` : ""}</span></button>`; }).join("")}</div>`;
   return `<div class="overlay" data-mods-overlay><div class="dialog dialog-xl mods-dialog" data-mods data-scroll="${escapeHtml(M.tab || "library")}" role="dialog" aria-modal="true" aria-labelledby="mods-h">
     <h3 id="mods-h">${SV(18, 18, ICONS.mod)} Mod Menus <span class="meta meta-h">${M.items.length ? M.items.length + " item" + (M.items.length === 1 ? "" : "s") : ""}</span></h3>
     <p class="mods-note" role="note">For offline / modded-console use. Unpack doesn't include or link to any mods and ships no catalog. It only goes online when you click Download, or Refresh / Install for a catalog you set up — the page itself stays offline.</p>
-    <div class="mods-tabs"><button class="btn btn-sm ${M.tab === "library" || !M.tab ? "btn-secondary" : "btn-quiet"}" data-mods-tab="library" type="button">Your files</button><button class="btn btn-sm ${M.tab === "download" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="download" type="button">Download from link</button><button class="btn btn-sm ${M.tab === "names" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="names" type="button">Known names${(M.names || []).length ? ` (${M.names.length})` : ""}</button><button class="btn btn-sm ${M.tab === "catalog" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="catalog" type="button">Catalog${catalogView?.updates ? ` <span class="pill" data-cat-upd-count>${catalogView.updates} update${catalogView.updates === 1 ? "" : "s"}</span>` : ""}</button></div>
+    <div class="mods-tabs"><button class="btn btn-sm ${M.tab === "library" || !M.tab ? "btn-secondary" : "btn-quiet"}" data-mods-tab="library" type="button" aria-pressed="${M.tab === "library" || !M.tab}">Your files</button><button class="btn btn-sm ${M.tab === "download" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="download" type="button" aria-pressed="${M.tab === "download"}">Download from link</button><button class="btn btn-sm ${M.tab === "names" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="names" type="button" aria-pressed="${M.tab === "names"}">Known names${(M.names || []).length ? ` (${M.names.length})` : ""}</button><button class="btn btn-sm ${M.tab === "catalog" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="catalog" type="button" aria-pressed="${M.tab === "catalog"}">Catalog${catalogView?.updates ? ` <span class="pill" data-cat-upd-count>${catalogView.updates} update${catalogView.updates === 1 ? "" : "s"}</span>` : ""}</button></div>
     ${M.tab === "download" ? renderModsDownload(M) : ""}${M.tab === "names" ? renderModNames(M) : ""}${M.tab === "catalog" ? renderCatalog() : ""}
     <div class="mods-bar${M.tab === "download" || M.tab === "names" || M.tab === "catalog" ? " is-hidden" : ""}">
       <input data-mods-q type="search" value="${escapeHtml(M.q)}" placeholder="Search your mods…" aria-label="Search your mods" />
@@ -2461,7 +2469,7 @@ function renderModsDownload(M) {
     <h4 class="meta meta-saved">Saved links <span class="meta">(${(M.links || []).length})</span></h4>
     <div class="mod-list">${(M.links || []).map((l, i) => `<div class="mod-row"><div class="mod-info"><strong>${escapeHtml(l.name || l.url)}</strong><span class="meta" title="${escapeHtml(l.url)}">${escapeHtml(l.url)}</span>
       ${l.game ? `<span class="pill">${escapeHtml(l.game)}</span>` : ""}${l.notes ? `<span>${escapeHtml(l.notes)}</span>` : ""}</div>
-      <div class="mod-act"><div class="actions"><button class="btn btn-secondary btn-sm" data-dl-reuse="${i}" type="button">Download</button><button class="btn btn-quiet btn-sm" data-dl-edit="${i}" type="button">Edit</button><button class="btn btn-quiet btn-sm" data-dl-del="${i}" type="button" aria-label="Delete">${SV(14,14,ICONS.x)}</button></div></div></div>`).join("") || `<div class="preview-empty">No saved links yet. Paste a URL and click Save link.</div>`}</div>
+      <div class="mod-act"><div class="actions"><button class="btn btn-secondary btn-sm" data-dl-reuse="${i}" type="button">Download</button><button class="btn btn-quiet btn-sm" data-dl-edit="${i}" type="button">Edit</button><button class="btn btn-quiet btn-sm" data-dl-del="${i}" type="button" aria-label="Delete ${escapeHtml(l.name || l.url)}">${SV(14,14,ICONS.x)}</button></div></div></div>`).join("") || `<div class="preview-empty">No saved links yet. Paste a URL and click Save link.</div>`}</div>
   </div>`;
 }
 let downloadBusy = false;
@@ -2842,7 +2850,7 @@ function renderHistory() {
         <span class="name" title="${escapeHtml(e.output || e.source || "")}">${escapeHtml(e.name)}</span>
         <span class="size">${escapeHtml(e.label || e.result)}</span>
         <span class="size">${escapeHtml(timeAgo(e.at))}</span>
-        ${e.output && mark !== "failed" ? `<button class="btn btn-quiet" data-reveal="${escapeHtml(String(e.at))}" type="button">Show</button>` : `<span></span>`}
+        ${e.output && mark !== "failed" ? `<button class="btn btn-quiet" data-reveal="${escapeHtml(String(e.at))}" type="button" aria-label="Show ${escapeHtml(e.name)} in Explorer">Show</button>` : `<span></span>`}
       </div>`;
     })
     .join("");
@@ -2905,7 +2913,7 @@ function renderComposer() {
   const c = composer;
   const total = c.items.reduce((n, i) => n + (i.is_dir ? 0 : i.size), 0);
   const rows = c.items
-    .map((it, i) => `<div class="row"><span>${icon(it.is_dir ? "folder" : "file")}</span><span class="name" title="${escapeHtml(it.path)}">${escapeHtml(it.name)}</span><span class="size">${it.is_dir ? "folder" : formatBytes(it.size)}</span>${c.busy ? "" : `<button class="btn btn-quiet" data-cmp-remove="${i}" type="button" aria-label="Remove">×</button>`}</div>`)
+    .map((it, i) => `<div class="row"><span>${icon(it.is_dir ? "folder" : "file")}</span><span class="name" title="${escapeHtml(it.path)}">${escapeHtml(it.name)}</span><span class="size">${it.is_dir ? "folder" : formatBytes(it.size)}</span>${c.busy ? "" : `<button class="btn btn-quiet" data-cmp-remove="${i}" type="button" aria-label="Remove ${escapeHtml(it.name)}">×</button>`}</div>`)
     .join("");
   return `<div class="overlay"><form class="dialog dialog-wide" data-composer>
     <h3>Create archive</h3>
@@ -3109,7 +3117,7 @@ function renderGod() {
       (i) => `<div class="god-row">
       <div class="god-top"><span class="dot ${i.phase === "done" ? "saved" : i.phase === "failed" ? "failed" : i.phase === "working" || i.phase === "queued" ? "saving" : "ready"}"></span>
         ${fileIcon(i.phase === "done" ? "god" : i.name)}<span class="name" title="${escapeHtml(i.path)}">${escapeHtml(i.name)}</span>${i.auto ? `<span class="pill">AUTO</span>` : ""}
-        ${i.phase === "working" || i.phase === "queued" ? `<button class="btn btn-quiet" data-god-cancel="${escapeHtml(i.id)}" type="button">Cancel</button>` : g.busy && i.phase !== "done" ? "" : `<button class="btn btn-quiet" data-god-remove="${escapeHtml(i.id)}" type="button" aria-label="Remove">×</button>`}</div>
+        ${i.phase === "working" || i.phase === "queued" ? `<button class="btn btn-quiet" data-god-cancel="${escapeHtml(i.id)}" type="button">Cancel</button>` : g.busy && i.phase !== "done" ? "" : `<button class="btn btn-quiet" data-god-remove="${escapeHtml(i.id)}" type="button" aria-label="Remove ${escapeHtml(i.name)}">×</button>`}</div>
       <label class="god-title">Game title <input data-god-title="${escapeHtml(i.id)}" value="${escapeHtml(i.title)}" ${i.phase === "ready" || i.phase === "failed" ? "" : "disabled"} placeholder="Shown on the Xbox dashboard" maxlength="63" /></label>
       <div class="qbar"><div data-job-bar="${escapeHtml(i.id)}" class="qbar-fill"></div></div>
       <div class="qstatus" data-job-status="${escapeHtml(i.id)}" data-status-kind="plain">${escapeHtml(i.status)}</div>
@@ -3503,7 +3511,7 @@ function renderSettings() {
       <div class="set-row set-stack"><div class="txt"><strong>Game library folders</strong><small>Where Unpack looks for your games (GOD folders or <code>Content\\0000000000000000</code>). The chosen output folder is always included.</small></div>
         <div class="cmp-list set-mt">${N.settings.libraries.map((l, i) => {
           const need = libraryGrants[l] === false;
-          return `<div class="row${need ? " row-warn" : ""}"><span class="name" title="${escapeHtml(l)}">${escapeHtml(l)}</span>${need ? `<span class="warn-text set-grant-hint">No file access</span><button class="btn btn-secondary btn-sm" data-lib-grant="${i}" type="button">Grant access</button>` : ""}<button class="btn btn-quiet" data-lib-remove="${i}" type="button" aria-label="Remove">${SV(14, 14, ICONS.x)}</button></div>`;
+          return `<div class="row${need ? " row-warn" : ""}"><span class="name" title="${escapeHtml(l)}">${escapeHtml(l)}</span>${need ? `<span class="warn-text set-grant-hint">No file access</span><button class="btn btn-secondary btn-sm" data-lib-grant="${i}" type="button">Grant access</button>` : ""}<button class="btn btn-quiet" data-lib-remove="${i}" type="button" aria-label="Remove ${escapeHtml(l)}">${SV(14, 14, ICONS.x)}</button></div>`;
         }).join("") || `<div class="preview-empty set-empty">No extra folders yet.</div>`}</div>
         ${foundRoots ? `<div class="cmp-list set-mt">${foundRoots.length ? foundRoots.map((r, i) => `<div class="row"><span class="name">${escapeHtml(r)}</span><button class="btn btn-secondary btn-sm" data-root-add="${i}" type="button" ${N.settings.libraries.includes(r) ? "disabled" : ""}>${N.settings.libraries.includes(r) ? "Added" : "Add"}</button></div>`).join("") : `<div class="preview-empty set-empty">No Content folders found at the top of any drive.</div>`}</div>` : ""}
         <div class="actions set-mt"><button class="btn btn-secondary btn-sm" data-lib-add type="button">Add folder…</button><button class="btn btn-secondary btn-sm" data-lib-scan type="button">Scan drives for Content folders</button></div></div>
@@ -4170,7 +4178,7 @@ function renderPassword() {
   return `<div class="overlay"><form class="dialog" data-pw>
     <h3>Password needed</h3>
     <p>${passwordPrompt.wrong ? `<span class="danger">That password didn't work.</span> ` : ""}${escapeHtml(passwordPrompt.filename)} is encrypted. Nothing is uploaded — the password stays on this computer.</p>
-    <input id="pw" type="password" autocomplete="off" placeholder="Archive password" />
+    <input id="pw" type="password" aria-label="Archive password" autocomplete="off" placeholder="Archive password" />
     <div class="actions">
       <button class="btn btn-primary" type="submit">Unlock</button>
       <button class="btn btn-secondary" type="button" data-pw-cancel>Cancel</button>
@@ -4241,7 +4249,7 @@ function renderQueueJobs() {
         <button class="qname" data-open="${escapeHtml(j.id)}" type="button"><span class="dot ${escapeHtml(j.phase || "opening")}"></span>${fileIcon(j.name)}<span class="name">${escapeHtml(j.name)}</span></button>
         <div class="qbar"><div data-job-bar="${escapeHtml(j.id)}" class="qbar-fill"></div></div>
         <span class="qstatus" data-job-status="${escapeHtml(j.id)}">${escapeHtml(j.status || j.phase)}</span>
-        ${j.phase === "queued" && waitIds.has(j.id) ? `<span class="actions"><button class="btn btn-quiet btn-sm" data-queue-up="${escapeHtml(j.id)}" type="button" title="Move up">↑</button><button class="btn btn-quiet btn-sm" data-queue-down="${escapeHtml(j.id)}" type="button" title="Move down">↓</button><button class="btn btn-quiet btn-sm" data-queue-front="${escapeHtml(j.id)}" type="button" title="Move to front">⤒</button><button class="btn btn-quiet btn-sm" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button></span>` : j.phase === "saving" || j.phase === "queued" ? `<button class="btn btn-quiet" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button>` : `<span></span>`}
+        ${j.phase === "queued" && waitIds.has(j.id) ? `<span class="actions"><button class="btn btn-quiet btn-sm" data-queue-up="${escapeHtml(j.id)}" type="button" title="Move up" aria-label="Move up: ${escapeHtml(j.name)}">↑</button><button class="btn btn-quiet btn-sm" data-queue-down="${escapeHtml(j.id)}" type="button" title="Move down" aria-label="Move down: ${escapeHtml(j.name)}">↓</button><button class="btn btn-quiet btn-sm" data-queue-front="${escapeHtml(j.id)}" type="button" title="Move to front" aria-label="Move to front: ${escapeHtml(j.name)}">⤒</button><button class="btn btn-quiet btn-sm" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button></span>` : j.phase === "saving" || j.phase === "queued" ? `<button class="btn btn-quiet" data-cancel-job="${escapeHtml(j.id)}" type="button">Cancel</button>` : `<span></span>`}
       </div>${(j.gods || []).map((g) => `<div class="qrow sub">
         <span class="qname" title="${escapeHtml(g.error || g.path)}"><span class="dot ${escapeHtml(g.phase)}"></span>${fileIcon(g.phase === "saved" ? "god" : g.name)}<span class="name">${escapeHtml(g.name)}</span></span>
         <div class="qbar"><div data-job-bar="${escapeHtml(g.id)}" class="qbar-fill"></div></div>
@@ -4489,7 +4497,7 @@ function renderTabs() {
   return `<div class="tabs">${jobs
     .map((j) => {
       const on = j.id === activeId ? " active" : "";
-      return `<div class="tab${on}"><button data-open="${j.id}">${escapeHtml(j.name)}</button><button class="close" data-close="${j.id}" aria-label="Close">×</button></div>`;
+      return `<div class="tab${on}"><button data-open="${j.id}">${escapeHtml(j.name)}</button><button class="close" data-close="${j.id}" aria-label="Close ${escapeHtml(j.name)}">×</button></div>`;
     })
     .join("")}<button class="btn btn-secondary" data-action="pick">Add archive</button>${
       ready
@@ -4533,7 +4541,7 @@ function renderJob(job) {
       job.files.length
         ? `<section class="workspace">
             <div class="card">
-              <div class="toolbar"><input data-search placeholder="Search files" value="${escapeHtml(query)}" /></div>
+              <div class="toolbar"><input data-search aria-label="Search files in this archive" placeholder="Search files" value="${escapeHtml(query)}" /></div>
               <div class="tree" data-scroll="${escapeHtml(job.id)}">${tree.length ? renderTree(tree) : `<div class="preview-empty">No files match.</div>`}</div>
             </div>
             <div class="card" id="preview">${renderPreview(selected)}</div>
