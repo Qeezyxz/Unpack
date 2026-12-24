@@ -2833,7 +2833,7 @@ fn k2_rename_during_replace_stops_and_rolls_back() {
     let away = td.path().join("away");
     let away_c = away.clone();
     *REPLACE_PAUSE.lock().unwrap() = Some(Box::new(move |n| {
-        if n == 4 {
+        if std::thread::current().name() == Some("k2-rename") && n == 4 {
             fs::rename(&dst_c, &away_c).unwrap();
             fs::create_dir_all(&dst_c).unwrap();
         }
