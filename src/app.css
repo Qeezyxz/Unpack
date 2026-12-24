@@ -255,6 +255,10 @@
     .lib-info .actions { margin-top: .2rem; }
     .lib-empty { display: flex; flex-direction: column; gap: .8rem; line-height: 1.55; }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+    /* Set by restoreView(): already on screen before this rebuild, so don't play the entrance again. */
+    .settled, .settled > .dialog, .settled .mod-card { animation: none; }
+    .settled .sum-ring, .settled .sum-check { animation: none; stroke-dashoffset: 0; }
+    .dialog:focus { outline: none; }
     .is-hidden { display: none !important; }
     .actions-end { justify-content: flex-end; }
     .actions-end-mt { justify-content: flex-end; margin-top: 1rem; }

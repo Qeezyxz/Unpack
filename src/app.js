@@ -9,6 +9,8 @@ const fileInput = Object.assign(document.createElement("input"), {
   className: "sr-only",
   accept: ".zip,.rar,.7z,.tar,.tgz,.gz,.bz2,.xz,application/zip,application/x-7z-compressed,application/vnd.rar,application/x-rar-compressed",
 });
+fileInput.tabIndex = -1; // opened by the buttons; not a tab stop of its own
+fileInput.setAttribute("aria-hidden", "true");
 document.body.appendChild(fileInput);
 
 let jobs = [];
@@ -1271,6 +1273,7 @@ function closeLibrary() {
   cancelLibraryScan();
   libCoverRun += 1;
   libraryView = null;
+  unhideXbox();
   render();
 }
 function libraryIndex(libs, maxAgeSecs, scanId) {
@@ -1452,6 +1455,13 @@ function openXbox() {
   startXboxLockPoll();
   if (xboxView.con.host && !xboxView.entries) xboxBrowse("/");
 }
+function closeXbox() {
+  if (xboxView.sends.some((s) => s.running)) { toast("A send is still running. Cancel it first."); return; }
+  xboxView = null;
+  render();
+}
+/** "From Library…" / "From Mod Menus…" hide Send to Xbox; closing that window brings it back. */
+function unhideXbox() { if (xboxView?.hidden) xboxView.hidden = false; }
 async function xboxBrowse(path) {
   const X = xboxView;
   if (!X.con.host.trim()) { X.error = "Enter the console's IP first (Aurora shows it on the main screen)."; render(); return; }
@@ -1564,7 +1574,7 @@ function renderXbox() {
   const crumbs = ["/", ...X.path.split("/").filter(Boolean)];
   const browser = X.entries === null ? `<div class="preview-empty lib-empty">${XBOX_ART}<div><strong>Connect to your console</strong><br>Turn on the FTP server in Aurora (or run XeXMenu / DashLaunch), enter the IP shown on the console and press Connect. Default login: xboxftp / xboxftp.</div></div>`
     : `<div class="xb-crumbs">${crumbs.map((s, k) => `<button class="chip" data-xb-crumb="${k}" type="button">${escapeHtml(k ? s : "Console")}</button>`).join("<span class=meta>›</span>")}</div>
-      <ul class="xb-list">${X.entries.length ? X.entries.map((e, k) => `<li>${e.is_dir ? `<button class="xb-dir" data-xb-open="${k}" type="button">${icon("folder")} ${escapeHtml(e.name)}</button>` : `<span class="xb-file">${icon("file")} ${escapeHtml(e.name)}</span><span class="meta">${formatBytes(e.size)}</span>`}${X.path !== "/" ? `<button class="btn btn-quiet btn-sm" data-xb-ren="${k}" type="button" title="Rename">Ren</button><button class="btn btn-quiet btn-sm" data-xb-del="${k}" type="button" title="Delete">Del</button>` : ""}</li>`).join("") : `<li class="meta">Empty folder</li>`}</ul>`;
+      <ul class="xb-list" data-scroll="${escapeHtml(X.path)}">${X.entries.length ? X.entries.map((e, k) => `<li>${e.is_dir ? `<button class="xb-dir" data-xb-open="${k}" type="button">${icon("folder")} ${escapeHtml(e.name)}</button>` : `<span class="xb-file">${icon("file")} ${escapeHtml(e.name)}</span><span class="meta">${formatBytes(e.size)}</span>`}${X.path !== "/" ? `<button class="btn btn-quiet btn-sm" data-xb-ren="${k}" type="button" title="Rename">Ren</button><button class="btn btn-quiet btn-sm" data-xb-del="${k}" type="button" title="Delete">Del</button>` : ""}</li>`).join("") : `<li class="meta">Empty folder</li>`}</ul>`;
   const sends = X.sends.map((s, i) => { const last = N.settings.xboxLastDest[s.kind]; const lock = s.running ? "disabled" : ""; return `<div class="xb-send" data-xb-item="${i}">
       <div class="xb-send-head"><strong title="${escapeHtml(s.src)}">${escapeHtml(s.name)}</strong>
         <select data-xb-kind="${i}" ${lock} aria-label="Type">${Object.entries(XBOX_KINDS).map(([k, v]) => `<option value="${k}" ${s.kind === k ? "selected" : ""}>${escapeHtml(v)}</option>`).join("")}</select>
@@ -1690,7 +1700,7 @@ function bindXbox() {
   const root = app.querySelector("[data-xbox]");
   if (!root) return;
   const X = xboxView;
-  const close = () => { if (X.sends.some((s) => s.running)) { toast("A send is still running. Cancel it first."); return; } xboxView = null; render(); };
+  const close = closeXbox;
   root.querySelector("[data-xb-close]")?.addEventListener("click", close);
   app.querySelector("[data-xb-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
   root.querySelectorAll("[data-xb-f]").forEach((el) => el.addEventListener("input", () => { X.con[el.dataset.xbF] = el.value; }));
@@ -1933,6 +1943,7 @@ async function openMods(tab = "library") {
   modsView.loading = false;
   render();
 }
+function closeMods() { modsView = null; unhideXbox(); render(); }
 async function identifyMods(items) {
   const res = await N.invoke("mod_identify", { paths: items.map((i) => i.path), hints: items.map((i) => hintFor(i.path)), learned: N.settings.modNames.map(({ key, tid }) => ({ key, tid })) }).catch((e) => items.map(() => ({ Err: String(e) })));
   items.forEach((it, k) => { const r = res[k] || {}; it.info = r.Ok || null; it.error = r.Err || ""; if (!it.mode) it.mode = defaultMode(it.info); });
@@ -1998,7 +2009,7 @@ function renderMods() {
         ${modTile(it)}<strong>${escapeHtml(it.builtin?.name || it.info?.name || N.baseName(it.path))}</strong>
         <span class="meta">${g ? escapeHtml(g.name) : `<span class="warn-text">Which game?</span>`}</span>
         <span><span class="pill">${escapeHtml(TYPE_LABEL[it.info?.kind] || "?")}</span>${g?.how === "guess" ? ` <span class="pill pill-soft">${g.conf}%</span>` : ""}${it.builtin ? ` <span class="pill" data-builtin-pill>Built-in</span>` : ""}${it.copy?.done ? ` <span class="pill ok">copied</span>` : ""}</span></button>`; }).join("")}</div>`;
-  return `<div class="overlay" data-mods-overlay><div class="dialog dialog-xl mods-dialog" data-mods role="dialog" aria-modal="true" aria-labelledby="mods-h">
+  return `<div class="overlay" data-mods-overlay><div class="dialog dialog-xl mods-dialog" data-mods data-scroll="${escapeHtml(M.tab || "library")}" role="dialog" aria-modal="true" aria-labelledby="mods-h">
     <h3 id="mods-h">${SV(18, 18, ICONS.mod)} Mod Menus <span class="meta meta-h">${M.items.length ? M.items.length + " item" + (M.items.length === 1 ? "" : "s") : ""}</span></h3>
     <p class="mods-note" role="note">For offline / modded-console use. Unpack doesn't include or link to any mods and ships no catalog. It only goes online when you click Download, or Refresh / Install for a catalog you set up — the page itself stays offline.</p>
     <div class="mods-tabs"><button class="btn btn-sm ${M.tab === "library" || !M.tab ? "btn-secondary" : "btn-quiet"}" data-mods-tab="library" type="button">Your files</button><button class="btn btn-sm ${M.tab === "download" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="download" type="button">Download from link</button><button class="btn btn-sm ${M.tab === "names" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="names" type="button">Known names${(M.names || []).length ? ` (${M.names.length})` : ""}</button><button class="btn btn-sm ${M.tab === "catalog" ? "btn-secondary" : "btn-quiet"}" data-mods-tab="catalog" type="button">Catalog${catalogView?.updates ? ` <span class="pill" data-cat-upd-count>${catalogView.updates} update${catalogView.updates === 1 ? "" : "s"}</span>` : ""}</button></div>
@@ -2499,7 +2510,7 @@ function bindMods() {
   const root = app.querySelector("[data-mods]");
   if (!root) return;
   const M = modsView;
-  const close = () => { modsView = null; render(); };
+  const close = closeMods;
   root.querySelector("[data-mods-close]")?.addEventListener("click", close);
   app.querySelector("[data-mods-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
   root.querySelectorAll("[data-mods-tab]").forEach((b) => b.addEventListener("click", async () => { M.tab = b.dataset.modsTab; if (M.tab === "catalog") await openCatalog(); else render(); }));
@@ -2880,6 +2891,11 @@ function openComposer(items = []) {
   render();
 }
 
+function closeComposer() {
+  if (composer?.busy) { toast("An archive is still being created. Cancel it first."); return; }
+  composer = null;
+  render();
+}
 function renderComposer() {
   if (!composer) return "";
   const c = composer;
@@ -2932,7 +2948,7 @@ function bindComposer() {
   form.querySelector("[data-cmp-format]")?.addEventListener("change", (e) => { c.format = e.target.value; render(); });
   form.querySelector("[data-cmp-level]")?.addEventListener("change", (e) => { c.level = Number(e.target.value); });
   form.querySelectorAll("[data-cmp-remove]").forEach((b) => b.addEventListener("click", () => { c.items.splice(Number(b.dataset.cmpRemove), 1); render(); }));
-  form.querySelector("[data-cmp-close]")?.addEventListener("click", () => { composer = null; render(); });
+  form.querySelector("[data-cmp-close]")?.addEventListener("click", closeComposer);
   form.querySelector("[data-cmp-cancel]")?.addEventListener("click", () => N.invoke("cancel_job", { id: c.id }).catch(() => {}));
   const add = async (directory) => {
     const res = await window.__TAURI__.dialog.open({ multiple: true, directory, title: directory ? "Add folders" : "Add files" });
@@ -3074,6 +3090,11 @@ function refreshDiscs() {
   for (const i of godPanel.items) if (i.phase === "ready" && i.discLine !== undefined) offerCompanions(i);
 }
 
+function closeGod() {
+  if (godPanel?.busy) { toast("ISOs are still converting. Cancel them first."); return; }
+  godPanel = null;
+  render();
+}
 function renderGod() {
   if (!godPanel) return "";
   const g = godPanel;
@@ -3126,7 +3147,7 @@ function bindGod() {
   root.querySelectorAll("[data-god-remove]").forEach((el) => el.addEventListener("click", () => { g.items = g.items.filter((i) => i.id !== el.dataset.godRemove); render(); refreshDiscs(); }));
   root.querySelectorAll("[data-god-cancel]").forEach((el) => el.addEventListener("click", () => cancelGod(find(el.dataset.godCancel))));
   root.querySelector("[data-god-cancel-all]")?.addEventListener("click", () => g.items.forEach((i) => cancelGod(i)));
-  root.querySelector("[data-god-close]")?.addEventListener("click", () => { godPanel = null; render(); });
+  root.querySelector("[data-god-close]")?.addEventListener("click", closeGod);
   root.querySelector("[data-god-dest]")?.addEventListener("click", async () => {
     const p = await N.pickFolder("Where should the GOD folders go?");
     if (p) { localStorage.setItem(GOD_DEST_KEY, p); render(); refreshDiscs(); }
@@ -3516,14 +3537,15 @@ function renderSettings() {
     <div class="actions set-done"><button class="btn btn-primary" data-settings-close type="button">Done</button></div>
   </div></div>`;
 }
+async function openSettings() { settingsOpen = true; if (N.IS_DESKTOP) await refreshLibraryGrants(); render(); }
+function closeSettings() { settingsOpen = false; confirmDelIso = false; foundRoots = null; render(); }
 function bindSettings() {
-  app.querySelector("[data-action=settings]")?.addEventListener("click", async () => { settingsOpen = true; await refreshLibraryGrants(); render(); app.querySelector("[data-settings-close]")?.focus(); });
+  app.querySelector("[data-action=settings]")?.addEventListener("click", openSettings);
   const root = app.querySelector("[data-settings]");
   if (!root) return;
-  const close = () => { settingsOpen = false; confirmDelIso = false; foundRoots = null; render(); app.querySelector("[data-action=settings]")?.focus(); };
+  const close = closeSettings;
   root.querySelector("[data-settings-close]")?.addEventListener("click", close);
   app.querySelector("[data-settings-overlay]")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) close(); });
-  root.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
   root.querySelector("[data-setting=notify]")?.addEventListener("change", (e) => { N.settings.notify = e.target.checked; });
   root.querySelectorAll("[data-theme-set]").forEach((b) => b.addEventListener("click", () => { N.settings.theme = b.dataset.themeSet; window.__applyTheme?.(); render(); }));
   root.querySelector("[data-set-deliso]")?.addEventListener("change", (e) => {
@@ -4249,7 +4271,12 @@ function renderDesk() {
 }
 
 function render() {
+  // A rebuild between mouse down and mouse up would swallow the click (leaving a field you just
+  // edited does exactly that), so wait for the button to come up.
+  if (pointerHeld) { renderPending = true; return; }
+  renderPending = false;
   const active = activeJob();
+  const view = captureView();
   app.innerHTML = `
     <header class="header">
       <div class="brand">
@@ -4304,6 +4331,144 @@ function render() {
   bind();
   updatePresence();
   paintAllJobBars();
+  restoreView(view);
+}
+
+// ---------------------------------------------------------------------------
+// render() rebuilds the whole page. These two carry over what the DOM alone knows (focus, half-typed
+// text, scroll positions, which windows are already open), so a job finishing in the background doesn't
+// interrupt what you're doing.
+// ---------------------------------------------------------------------------
+// Every window: how to find it, what Escape does, and what gets focus when it opens (default: the
+// window itself, so it starts at the top and a screen reader reads its title).
+const DIALOGS = {
+  composer: { sel: "[data-composer]", close: closeComposer },
+  god: { sel: "[data-god]", close: closeGod },
+  settings: { sel: "[data-settings]", close: closeSettings },
+  library: { sel: "[data-library]", close: closeLibrary },
+  folder: { sel: "[data-folder-overlay] .dialog", close: () => { folderConfirm = null; render(); } },
+  mods: { sel: "[data-mods]", close: closeMods },
+  homebrew: { sel: "[data-homebrew]", close: () => { homebrewView = null; render(); } },
+  xbox: { sel: "[data-xbox]", close: closeXbox },
+  shots: { sel: "[data-xb-shots-overlay] .dialog", close: () => { if (!xboxView.shotsBusy) { xboxView.shots = null; render(); } } },
+  shortcuts: { sel: "[data-sc-overlay] .dialog", close: () => { shortcutsOpen = false; render(); } },
+  password: { sel: "[data-pw]", close: () => app.querySelector("[data-pw-cancel]")?.click(), focus: "#pw" },
+  exportFmt: { sel: "[data-fmt-overlay] .dialog", close: () => app.querySelector("[data-fmt-cancel]")?.click(), focus: "[data-fmt-json]" },
+  dlcPick: { sel: "[data-dlc-pick-overlay] .dialog", close: () => app.querySelector("[data-dlc-pick-skip]")?.click() },
+};
+let pointerHeld = false;
+let pointerTimer = null;
+let renderPending = false;
+let dialogStack = []; // open windows, oldest first: { key, opener }
+let wantFocus = null; // the control to go back to when it was disabled or missing for a moment
+const SCROLLERS = ".dialog, .cmp-list, .tree, .qlist, .queue, .mod-grid, .hb-grid, .xb-list, .preview-body, .xb-shot-grid, .sc-list-scroll";
+const ENTRANCES = [".main", ".tips", ".summary", ".panel", ".qrow", ".mod-card"];
+
+/** A selector + position that finds the same control again after a rebuild. */
+function focusKey(el) {
+  if (!el || !app.contains(el)) return null;
+  if (el.id) return { sel: "#" + CSS.escape(el.id), n: 0 };
+  const data = [...el.attributes].filter((a) => a.name.startsWith("data-"));
+  if (!data.length || el.matches(".dialog")) return null;
+  const sel = el.tagName.toLowerCase() + data.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+  return { sel, n: [...app.querySelectorAll(sel)].indexOf(el) };
+}
+const findKey = (k) => (k ? app.querySelectorAll(k.sel)[k.n] || null : null);
+const dialogKeyOf = (el) => Object.keys(DIALOGS).find((k) => el.closest(".overlay")?.querySelector(DIALOGS[k].sel)) || "page";
+function scrollKeys() {
+  const seen = {};
+  return [...app.querySelectorAll(SCROLLERS)].map((el) => {
+    // data-scroll names what the list shows (a folder, a tab): different content starts at the top.
+    const base = `${dialogKeyOf(el)}|${el.classList[0]}|${el.dataset.scroll || ""}`;
+    seen[base] = (seen[base] || 0) + 1;
+    return [`${base}|${seen[base]}`, el];
+  });
+}
+
+function captureView() {
+  const el = document.activeElement;
+  const key = focusKey(el);
+  if (key) wantFocus = key;
+  const text = key && /^(INPUT|TEXTAREA)$/.test(el.tagName) && !/^(checkbox|radio)$/.test(el.type);
+  let sel = null;
+  if (text) try { sel = [el.selectionStart, el.selectionEnd]; } catch {}
+  return {
+    typed: text ? { value: el.value, was: el.defaultValue, sel } : null,
+    scroll: new Map(scrollKeys().filter(([, e]) => e.scrollTop || e.scrollLeft).map(([k, e]) => [k, [e.scrollTop, e.scrollLeft]])),
+    entrances: ENTRANCES.map((s) => app.querySelectorAll(s).length),
+    focusInApp: !el || el === document.body || app.contains(el),
+  };
+}
+
+function restoreView(view) {
+  // Windows stack in the order they were opened, whatever their order in the markup.
+  const before = dialogStack;
+  const open = Object.keys(DIALOGS).filter((k) => app.querySelector(DIALOGS[k].sel));
+  const added = open.filter((k) => !before.some((d) => d.key === k));
+  dialogStack = [...before.filter((d) => open.includes(d.key)), ...added.map((key) => ({ key, opener: wantFocus }))];
+  const top = dialogStack.at(-1);
+  for (const child of app.children) child.inert = !!top;
+  for (const d of dialogStack) {
+    const box = app.querySelector(DIALOGS[d.key].sel);
+    const overlay = box.closest(".overlay");
+    box.tabIndex = -1;
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const h = box.querySelector("h3");
+    if (h) { h.id ||= "dlg-" + d.key; box.setAttribute("aria-labelledby", h.id); }
+    if (!added.includes(d.key)) overlay.classList.add("settled");
+    overlay.inert = d !== top;
+    if (dialogStack.length > 1) app.append(overlay);
+  }
+  // Entrance animations play once, not on every rebuild.
+  ENTRANCES.forEach((s, i) => {
+    const els = app.querySelectorAll(s);
+    if (els.length <= view.entrances[i]) els.forEach((e) => e.classList.add("settled"));
+  });
+
+  if (view.focusInApp) {
+    const box = top && app.querySelector(DIALOGS[top.key].sel);
+    const closed = before.filter((d) => !open.includes(d.key)).at(-1);
+    let target = null;
+    if (top && added.includes(top.key)) {
+      wantFocus = null;
+      target = (DIALOGS[top.key].focus && box.querySelector(DIALOGS[top.key].focus)) || box;
+    } else {
+      target = findKey(wantFocus) || (closed && findKey(closed.opener));
+      if (!target || target.disabled || target.closest("[inert]")) target = box || null;
+      else if (view.typed && target.defaultValue === view.typed.was && target.value !== view.typed.value) {
+        // Text the app hasn't taken yet (it reads some fields only when you leave them).
+        const typed = (target.value = view.typed.value);
+        target.addEventListener("blur", () => { if (target.isConnected && target.value === typed) target.dispatchEvent(new Event("change")); }, { once: true });
+      }
+    }
+    if (target && target !== document.activeElement) {
+      target.focus({ preventScroll: true });
+      if (view.typed?.sel && target.value === view.typed.value) try { target.setSelectionRange(...view.typed.sel); } catch {}
+    }
+  }
+  for (const [k, el] of scrollKeys()) {
+    const at = view.scroll.get(k);
+    if (at) [el.scrollTop, el.scrollLeft] = at;
+  }
+}
+// The person moved on by mouse: don't pull focus back to the control they left.
+window.addEventListener("pointerdown", (e) => {
+  wantFocus = null;
+  if (e.target.closest?.("select")) return; // its popup may swallow the mouse up
+  pointerHeld = true;
+  clearTimeout(pointerTimer);
+  pointerTimer = setTimeout(releasePointer, 800); // never hold updates back for long
+}, true);
+for (const evt of ["pointerup", "pointercancel", "blur"]) window.addEventListener(evt, (e) => {
+  if (evt === "blur" && e.target !== window) return;
+  pointerHeld = false;
+  setTimeout(releasePointer, 0); // after the click itself has been handled
+}, true);
+function releasePointer() {
+  clearTimeout(pointerTimer);
+  pointerHeld = false;
+  if (renderPending) render();
 }
 
 function renderTabs() {
@@ -4356,7 +4521,7 @@ function renderJob(job) {
         ? `<section class="workspace">
             <div class="card">
               <div class="toolbar"><input data-search placeholder="Search files" value="${escapeHtml(query)}" /></div>
-              <div class="tree">${tree.length ? renderTree(tree) : `<div class="preview-empty">No files match.</div>`}</div>
+              <div class="tree" data-scroll="${escapeHtml(job.id)}">${tree.length ? renderTree(tree) : `<div class="preview-empty">No files match.</div>`}</div>
             </div>
             <div class="card" id="preview">${renderPreview(selected)}</div>
           </section>`
@@ -4595,24 +4760,23 @@ window.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
   const k = e.key.toLowerCase();
+  if (e.key === "Escape") {
+    // Escape in a filled search box clears it (built into the box); otherwise it closes the front window.
+    if (document.activeElement?.type === "search" && document.activeElement.value) return;
+    const top = dialogStack.at(-1);
+    if (top) { e.preventDefault(); DIALOGS[top.key].close(); }
+    return;
+  }
   if (mod && k === "o") { e.preventDefault(); pickAny(); return; }
   if (!N.IS_DESKTOP) return;
-  if (mod && k === ",") { e.preventDefault(); settingsOpen = true; render(); }
+  if (mod && k === ",") { e.preventDefault(); openSettings(); }
   else if (mod && k === "l") { e.preventDefault(); openLibrary(); }
-  else if (mod && k === "m") { e.preventDefault(); openMods(); }
+  else if (mod && k === "m") { e.preventDefault(); if (!modsView) openMods(); }
   else if (mod && k === "d") { e.preventDefault(); pickDlc().catch((err) => toast(String(err))); }
   else if (mod && k === "g") { e.preventDefault(); openGod(); }
   else if (mod && e.shiftKey && k === "x" && N.IS_DESKTOP) { e.preventDefault(); openXbox(); }
   else if (mod && k === "n" && nativeOk) { e.preventDefault(); openComposer(); }
   else if (!mod && e.key === "?" && !typing) { shortcutsOpen = true; render(); }
-  else if (e.key === "Escape") {
-    if (shortcutsOpen) { shortcutsOpen = false; render(); }
-    else if (folderConfirm) { folderConfirm = null; render(); }
-    else if (modsView) { modsView = null; render(); }
-    else if (xboxView && !xboxView.sends.some((s) => s.running)) { xboxView = null; render(); }
-    else if (libraryView) closeLibrary();
-    else if (settingsOpen) { settingsOpen = false; confirmDelIso = false; foundRoots = null; render(); }
-  }
 });
 ["dragenter", "dragover", "dragleave", "drop"].forEach((evt) =>
   window.addEventListener(evt, (e) => {
